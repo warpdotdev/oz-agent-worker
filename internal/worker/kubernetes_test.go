@@ -400,6 +400,7 @@ func TestExecuteTaskSucceedsWhenSidecarExitsBeforeJobComplete(t *testing.T) {
 	defer podWatch.Stop()
 
 	var createdJob *batchv1.Job
+	jobCreated := make(chan struct{})
 	fakeClient.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		createAction, ok := action.(k8stesting.CreateActionImpl)
 		if !ok {
@@ -410,16 +411,15 @@ func TestExecuteTaskSucceedsWhenSidecarExitsBeforeJobComplete(t *testing.T) {
 			t.Fatalf("expected Job object, got %T", createAction.GetObject())
 		}
 		createdJob = job.DeepCopy()
+		close(jobCreated)
 		return false, nil, nil
 	})
 	// The Job Complete condition arrives only after the pod wind-down event
 	// below has been delivered and inspected.
 	fakeClient.PrependWatchReactor("jobs", func(action k8stesting.Action) (bool, watch.Interface, error) {
 		go func() {
+			<-jobCreated
 			time.Sleep(60 * time.Millisecond)
-			if createdJob == nil {
-				return
-			}
 			completedJob := createdJob.DeepCopy()
 			completedJob.Status.Conditions = []batchv1.JobCondition{
 				{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
@@ -546,62 +546,6 @@ func TestHandleJobStateDetectsCompletion(t *testing.T) {
 			t.Fatalf("expected failure error, got %v", result.err)
 		}
 	})
-}
-
-func TestWatchJobReturnsWatchInterface(t *testing.T) {
-	fakeClient := fake.NewSimpleClientset()
-	backend := &KubernetesBackend{
-		config: KubernetesBackendConfig{
-			Namespace: "agents",
-		},
-		clientset: fakeClient,
-	}
-
-	watcher, err := backend.watchJob(context.Background(), "my-job")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	defer watcher.Stop()
-
-	// The fake client's watch should be open (channel not closed).
-	select {
-	case _, ok := <-watcher.ResultChan():
-		if !ok {
-			t.Fatal("watch channel unexpectedly closed")
-		}
-	case <-time.After(50 * time.Millisecond):
-		// No events yet — expected for an empty cluster.
-	}
-}
-
-func TestWatchReconnectsOnChannelClose(t *testing.T) {
-	// Verify that closing a watch channel and reopening works with the fake client.
-	fakeClient := fake.NewSimpleClientset()
-	backend := &KubernetesBackend{
-		config: KubernetesBackendConfig{
-			Namespace: "agents",
-		},
-		clientset: fakeClient,
-	}
-
-	watcher1, err := backend.watchJob(context.Background(), "my-job")
-	if err != nil {
-		t.Fatalf("unexpected error on first watch: %v", err)
-	}
-	watcher1.Stop()
-
-	// After stopping, ResultChan should be closed.
-	_, ok := <-watcher1.ResultChan()
-	if ok {
-		t.Fatal("expected channel to be closed after Stop")
-	}
-
-	// Reopening should succeed.
-	watcher2, err := backend.watchJob(context.Background(), "my-job")
-	if err != nil {
-		t.Fatalf("unexpected error on re-watch: %v", err)
-	}
-	defer watcher2.Stop()
 }
 
 func TestMergeKubernetesEnvVars(t *testing.T) {
@@ -982,6 +926,7 @@ func TestExecuteTaskMixesImageAndCopyVolumes(t *testing.T) {
 	defer podWatch.Stop()
 
 	var createdJob *batchv1.Job
+	jobCreated := make(chan struct{})
 	fakeClient.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		createAction, ok := action.(k8stesting.CreateActionImpl)
 		if !ok {
@@ -992,14 +937,13 @@ func TestExecuteTaskMixesImageAndCopyVolumes(t *testing.T) {
 			t.Fatalf("expected Job object, got %T", createAction.GetObject())
 		}
 		createdJob = job.DeepCopy()
+		close(jobCreated)
 		return false, nil, nil
 	})
 	fakeClient.PrependWatchReactor("jobs", func(action k8stesting.Action) (bool, watch.Interface, error) {
 		go func() {
+			<-jobCreated
 			time.Sleep(10 * time.Millisecond)
-			if createdJob == nil {
-				return
-			}
 			completedJob := createdJob.DeepCopy()
 			completedJob.Status.Conditions = []batchv1.JobCondition{
 				{
@@ -1189,6 +1133,7 @@ func TestExecuteTaskUsesCopyInitContainersByDefault(t *testing.T) {
 	defer podWatch.Stop()
 
 	var createdJob *batchv1.Job
+	jobCreated := make(chan struct{})
 	fakeClient.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		createAction, ok := action.(k8stesting.CreateActionImpl)
 		if !ok {
@@ -1199,14 +1144,13 @@ func TestExecuteTaskUsesCopyInitContainersByDefault(t *testing.T) {
 			t.Fatalf("expected Job object, got %T", createAction.GetObject())
 		}
 		createdJob = job.DeepCopy()
+		close(jobCreated)
 		return false, nil, nil
 	})
 	fakeClient.PrependWatchReactor("jobs", func(action k8stesting.Action) (bool, watch.Interface, error) {
 		go func() {
+			<-jobCreated
 			time.Sleep(10 * time.Millisecond)
-			if createdJob == nil {
-				return
-			}
 			completedJob := createdJob.DeepCopy()
 			completedJob.Status.Conditions = []batchv1.JobCondition{
 				{
@@ -1358,6 +1302,7 @@ func executeTaskOnBackendAndCaptureJob(t *testing.T, backend *KubernetesBackend,
 	defer podWatch.Stop()
 
 	var createdJob *batchv1.Job
+	jobCreated := make(chan struct{})
 	fakeClient.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		createAction, ok := action.(k8stesting.CreateActionImpl)
 		if !ok {
@@ -1368,14 +1313,13 @@ func executeTaskOnBackendAndCaptureJob(t *testing.T, backend *KubernetesBackend,
 			t.Fatalf("expected Job object, got %T", createAction.GetObject())
 		}
 		createdJob = job.DeepCopy()
+		close(jobCreated)
 		return false, nil, nil
 	})
 	fakeClient.PrependWatchReactor("jobs", func(action k8stesting.Action) (bool, watch.Interface, error) {
 		go func() {
+			<-jobCreated
 			time.Sleep(10 * time.Millisecond)
-			if createdJob == nil {
-				return
-			}
 			completedJob := createdJob.DeepCopy()
 			completedJob.Status.Conditions = []batchv1.JobCondition{
 				{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
@@ -2192,6 +2136,7 @@ func TestExecuteTaskDeletesJobOnSuccess(t *testing.T) {
 	defer podWatch.Stop()
 
 	var createdJob *batchv1.Job
+	jobCreated := make(chan struct{})
 	fakeClient.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		createAction, ok := action.(k8stesting.CreateActionImpl)
 		if !ok {
@@ -2202,14 +2147,13 @@ func TestExecuteTaskDeletesJobOnSuccess(t *testing.T) {
 			t.Fatalf("expected Job object, got %T", createAction.GetObject())
 		}
 		createdJob = job.DeepCopy()
+		close(jobCreated)
 		return false, nil, nil
 	})
 	fakeClient.PrependWatchReactor("jobs", func(action k8stesting.Action) (bool, watch.Interface, error) {
 		go func() {
+			<-jobCreated
 			time.Sleep(10 * time.Millisecond)
-			if createdJob == nil {
-				return
-			}
 			completed := createdJob.DeepCopy()
 			completed.Status.Conditions = []batchv1.JobCondition{
 				{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
@@ -2257,6 +2201,7 @@ func TestExecuteTaskPreservesJobOnFailure(t *testing.T) {
 	defer podWatch.Stop()
 
 	var createdJob *batchv1.Job
+	jobCreated := make(chan struct{})
 	fakeClient.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		createAction, ok := action.(k8stesting.CreateActionImpl)
 		if !ok {
@@ -2267,14 +2212,13 @@ func TestExecuteTaskPreservesJobOnFailure(t *testing.T) {
 			t.Fatalf("expected Job object, got %T", createAction.GetObject())
 		}
 		createdJob = job.DeepCopy()
+		close(jobCreated)
 		return false, nil, nil
 	})
 	fakeClient.PrependWatchReactor("jobs", func(action k8stesting.Action) (bool, watch.Interface, error) {
 		go func() {
+			<-jobCreated
 			time.Sleep(10 * time.Millisecond)
-			if createdJob == nil {
-				return
-			}
 			failed := createdJob.DeepCopy()
 			failed.Status.Conditions = []batchv1.JobCondition{
 				{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "BackoffLimitExceeded"},

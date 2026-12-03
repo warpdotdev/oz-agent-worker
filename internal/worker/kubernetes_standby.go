@@ -11,11 +11,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
-	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
 )
-
-const kubernetesStandbyWatchRetryInterval = 5 * time.Second
 
 func kubernetesStandbyJobName(sandboxID string) (string, error) {
 	if err := validateStandbyID(sandboxID); err != nil {
@@ -83,58 +80,35 @@ func (b *KubernetesBackend) cancelStandby(ctx context.Context, sandboxID string)
 func (b *KubernetesBackend) WatchStandbyExits(ctx context.Context, report func(sandboxID string, exitCode int, reason string)) {
 	pods, releasePods := b.acquirePodObservation(ctx)
 	defer releasePods()
-	waitedForSync := false
+	jobs, releaseJobs := b.acquireJobObservation(ctx)
+	defer releaseJobs()
+	subscription, unsubscribe := jobs.subscribe("")
+	defer unsubscribe()
 	reported := make(map[k8stypes.UID]bool)
-	selector := fmt.Sprintf("%s,%s=%s", StandbyKubernetesLabel, kubernetesWorkerIDLabel, sanitizeKubernetesLabelValue(b.config.WorkerID))
-	for {
-		watcher, err := b.watchStandbyJobs(ctx, selector)
-		if err != nil {
-			log.Warnf(ctx, "Failed to watch standby Jobs: %v", err)
-		} else {
-			if !waitedForSync {
-				syncCtx, cancelSync := context.WithTimeout(ctx, kubernetesAPIRequestTimeout)
-				if !cache.WaitForCacheSync(syncCtx.Done(), pods.HasSynced) && ctx.Err() == nil {
-					log.Warnf(ctx, "Standby Pod cache did not sync before timeout; using live lookups until synced")
-				}
-				cancelSync()
-				waitedForSync = true
-			}
-			b.consumeStandbyJobEvents(ctx, watcher, pods, reported, report)
-			watcher.Stop()
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(kubernetesStandbyWatchRetryInterval):
-		}
+	syncCtx, cancelSync := context.WithTimeout(ctx, kubernetesAPIRequestTimeout)
+	if !cache.WaitForCacheSync(syncCtx.Done(), pods.HasSynced) && ctx.Err() == nil {
+		log.Warnf(ctx, "Standby Pod cache did not sync before timeout; using live lookups until synced")
 	}
-}
-
-func (b *KubernetesBackend) consumeStandbyJobEvents(ctx context.Context, watcher watch.Interface, pods cache.SharedIndexInformer, reported map[k8stypes.UID]bool, report func(sandboxID string, exitCode int, reason string)) {
+	cancelSync()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case event, ok := <-watcher.ResultChan():
-			if !ok || event.Type == watch.Error {
-				return
+		case <-subscription.updates:
+			for uid, job := range jobs.takePending(subscription) {
+				if job == nil {
+					delete(reported, uid)
+					continue
+				}
+				sandboxID := job.Labels[StandbyKubernetesLabel]
+				if reported[job.UID] || sandboxID == "" || (!jobComplete(job) && !jobFailed(job)) {
+					continue
+				}
+				reported[job.UID] = true
+				exitCode, reason := b.kubernetesStandbyExitStatus(ctx, job, pods)
+				report(sandboxID, exitCode, reason)
+				b.kubernetesStandbyDeleteJob(ctx, job)
 			}
-			job, ok := event.Object.(*batchv1.Job)
-			if !ok {
-				continue
-			}
-			if event.Type == watch.Deleted {
-				delete(reported, job.UID)
-				continue
-			}
-			sandboxID := job.Labels[StandbyKubernetesLabel]
-			if reported[job.UID] || sandboxID == "" || (!jobComplete(job) && !jobFailed(job)) {
-				continue
-			}
-			reported[job.UID] = true
-			exitCode, reason := b.kubernetesStandbyExitStatus(ctx, job, pods)
-			report(sandboxID, exitCode, reason)
-			b.kubernetesStandbyDeleteJob(ctx, job)
 		}
 	}
 }
@@ -190,14 +164,4 @@ func kubernetesStandbyPodExitCode(pod *corev1.Pod, job *batchv1.Job) (int, bool)
 		}
 	}
 	return 0, false
-}
-
-func (b *KubernetesBackend) watchStandbyJobs(ctx context.Context, labelSelector string) (watch.Interface, error) {
-	return retryKubernetesAPI(ctx, kubernetesAPIBackoff(), func() (watch.Interface, error) {
-		return openKubernetesWatch(ctx, kubernetesAPIRequestTimeout, func(watchCtx context.Context) (watch.Interface, error) {
-			return b.clientset.BatchV1().Jobs(b.config.Namespace).Watch(watchCtx, metav1.ListOptions{
-				LabelSelector: labelSelector,
-			})
-		})
-	})
 }

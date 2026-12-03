@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"sort"
 	"strings"
@@ -24,7 +25,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
@@ -121,6 +121,8 @@ type KubernetesBackendConfig struct {
 	WorkerID              string
 	Namespace             string
 	Kubeconfig            string
+	QPS                   float32
+	Burst                 int
 	DefaultImage          string
 	ImagePullPolicy       string
 	UseImageVolumes       *bool
@@ -194,6 +196,8 @@ type KubernetesBackend struct {
 	useImageVolumes  bool
 	podObservationMu sync.Mutex
 	podObservation   *kubernetesPodObservation
+	jobObservationMu sync.Mutex
+	jobObservation   *kubernetesJobObservation
 }
 
 func (b *KubernetesBackend) Capabilities() backendCapabilities {
@@ -221,7 +225,17 @@ func NewKubernetesBackend(ctx context.Context, config KubernetesBackendConfig) (
 	if err != nil {
 		return nil, fmt.Errorf("failed to build Kubernetes client config: %w", err)
 	}
-
+	if config.QPS < 0 || math.IsNaN(float64(config.QPS)) || math.IsInf(float64(config.QPS), 0) || config.Burst < 0 {
+		return nil, fmt.Errorf("kubernetes QPS must be finite and non-negative, and burst must not be negative")
+	}
+	if config.QPS == 0 {
+		config.QPS = 50
+	}
+	if config.Burst == 0 {
+		config.Burst = 100
+	}
+	clientConfig.QPS = config.QPS
+	clientConfig.Burst = config.Burst
 	clientset, err := kubernetes.NewForConfig(clientConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Kubernetes client: %w", err)
@@ -455,6 +469,20 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 	}
 
 	log.Infof(ctx, "Creating Kubernetes Job %s in namespace %s", jobName, b.config.Namespace)
+	jobs, releaseJobs := b.acquireJobObservation(ctx)
+	defer releaseJobs()
+	jobSubscription, unsubscribeJob := jobs.subscribe(jobName)
+	defer unsubscribeJob()
+	syncJobCtx, cancelJobSync := context.WithTimeout(ctx, kubernetesAPIRequestTimeout)
+	jobsSynced := cache.WaitForCacheSync(syncJobCtx.Done(), jobs.HasSynced)
+	cancelJobSync()
+	if !jobsSynced {
+		if ctx.Err() != nil {
+			return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonTaskCancelled, ctx.Err()))
+		}
+		failure := newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonJobWatch, fmt.Errorf("failed to sync Kubernetes Job cache before creating Job %s", jobName))
+		return executeError(withFailureDetails(failure, buildKubernetesFailureDetails(kubernetesFailureSourceJobWatch, job, nil, nil, nil)))
+	}
 	doneJobCreate := params.SetupEvents.startPhase(ctx, SetupEventJobCreate)
 	createdJob, err := b.clientset.BatchV1().Jobs(b.config.Namespace).Create(ctx, job, metav1.CreateOptions{})
 	if err != nil {
@@ -534,17 +562,6 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 		logStreams.finish(finalCtx)
 	}()
 
-	jobWatcher, err := b.watchJob(ctx, jobName)
-	if err != nil {
-		failure := newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonJobWatch, fmt.Errorf("failed to watch Job %s: %w", jobName, err))
-		return executeError(withFailureDetails(failure, b.kubernetesFailureDetails(ctx, kubernetesFailureSourceJobWatch, job, nil, nil)))
-	}
-	defer func() {
-		if jobWatcher != nil {
-			jobWatcher.Stop()
-		}
-	}()
-
 	syncCtx, cancelSync := context.WithTimeout(ctx, kubernetesAPIRequestTimeout)
 	synced := cache.WaitForCacheSync(syncCtx.Done(), pods.HasSynced)
 	cancelSync()
@@ -567,38 +584,27 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 			log.Infof(ctx, "Stopping local watch for Kubernetes Job %s after task context cancellation", jobName)
 			return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonTaskCancelled, ctx.Err()))
 
-		case event, ok := <-jobWatcher.ResultChan():
-			if !ok {
-				// Watch closed; reopen.
-				jobWatcher.Stop()
-				jobWatcher, err = b.watchJob(ctx, jobName)
-				if err != nil {
-					failure := newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonJobWatch, fmt.Errorf("failed to re-watch Job %s: %w", jobName, err))
-					return executeError(withFailureDetails(failure, b.kubernetesFailureDetails(ctx, kubernetesFailureSourceJobWatch, job, nil, nil)))
-				}
-				continue
-			}
-			if event.Type == watch.Error {
-				log.Warnf(ctx, "Job watch error for %s, reopening", jobName)
-				jobWatcher.Stop()
-				jobWatcher, err = b.watchJob(ctx, jobName)
-				if err != nil {
-					failure := newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonJobWatch, fmt.Errorf("failed to re-watch Job %s: %w", jobName, err))
-					return executeError(withFailureDetails(failure, b.kubernetesFailureDetails(ctx, kubernetesFailureSourceJobWatch, job, nil, nil)))
-				}
-				continue
-			}
-			jobState, ok := event.Object.(*batchv1.Job)
-			if !ok {
-				continue
-			}
-			if jobState.UID != createdJob.UID {
+		case <-jobSubscription.updates:
+			jobState := jobs.job(b.config.Namespace + "/" + jobName)
+			deleted := jobs.deletedJob(jobSubscription, createdJob.UID)
+			if jobState != nil && jobState.UID != createdJob.UID {
 				failure := newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonJobWatch, fmt.Errorf("job %s was replaced while watching", jobName))
 				return executeError(withFailureDetails(failure, b.kubernetesFailureDetails(ctx, kubernetesFailureSourceJobWatch, job, nil, nil)))
+			}
+			if deleted != nil {
+				jobState = deleted
+			}
+			// Cache propagation may lag Create; absence alone is not deletion.
+			if jobState == nil {
+				continue
 			}
 			job = jobState
 			if result := b.handleJobStateAt(ctx, jobState, params.TaskID, podSelector, kubernetesFailureSourceJobWatch); result != nil {
 				return result.outcome()
+			}
+			if deleted != nil {
+				failure := newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonJobWatch, fmt.Errorf("job %s was deleted while watching", jobName))
+				return executeError(withJobDisposition(withFailureDetails(failure, b.kubernetesFailureDetails(ctx, kubernetesFailureSourceJobWatch, job, nil, nil)), jobExecutionStopped))
 			}
 
 		case <-podUpdates:
@@ -608,27 +614,22 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 				logStreams.observePod(&cachedPods[i])
 			}
 			if failure := b.detectPodFailureAt(ctx, cachedPods, job, kubernetesFailureSourcePodWatch); failure != nil {
-				b.refreshFailureJobDetails(ctx, failure, jobName)
+				b.refreshFailureJobDetails(failure, jobs.job(b.config.Namespace+"/"+jobName), createdJob.UID)
 				return executeError(failure)
 			}
 
 		case <-safetyTicker.C:
-			// Safety-net poll: catch anything the watches may have missed.
-			jobState, err := b.getTaskJob(ctx, jobName)
-			if err != nil {
-				if apierrors.IsNotFound(err) && ctx.Err() != nil {
-					return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonTaskCancelled, ctx.Err()))
-				}
-				failure := newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonJobWatch, fmt.Errorf("failed to get Job %s: %w", jobName, err))
-				return executeError(withFailureDetails(failure, b.kubernetesFailureDetails(ctx, kubernetesFailureSourceSafetyPoll, job, nil, nil)))
-			}
-			if jobState.UID != createdJob.UID {
+			// Recheck time-based Pod failures without adding per-task API reads.
+			jobState := jobs.job(b.config.Namespace + "/" + jobName)
+			if jobState != nil && jobState.UID != createdJob.UID {
 				failure := newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonJobWatch, fmt.Errorf("job %s was replaced while polling", jobName))
 				return executeError(withFailureDetails(failure, b.kubernetesFailureDetails(ctx, kubernetesFailureSourceSafetyPoll, job, nil, nil)))
 			}
-			job = jobState
-			if result := b.handleJobStateAt(ctx, jobState, params.TaskID, podSelector, kubernetesFailureSourceSafetyPoll); result != nil {
-				return result.outcome()
+			if jobState != nil {
+				job = jobState
+				if result := b.handleJobStateAt(ctx, jobState, params.TaskID, podSelector, kubernetesFailureSourceSafetyPoll); result != nil {
+					return result.outcome()
+				}
 			}
 
 			cachedPods := pods.podsForJob(createdJob.UID)
@@ -636,7 +637,7 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 				setupPhases.observePod(ctx, &cachedPods[i])
 				logStreams.observePod(&cachedPods[i])
 			}
-			if failure := b.detectPodFailureAt(ctx, cachedPods, jobState, kubernetesFailureSourceSafetyPoll); failure != nil {
+			if failure := b.detectPodFailureAt(ctx, cachedPods, job, kubernetesFailureSourceSafetyPoll); failure != nil {
 				return executeError(failure)
 			}
 		}
@@ -750,16 +751,6 @@ func (b *KubernetesBackend) handleJobStateAt(ctx context.Context, jobState *batc
 		return &jobResult{err: withJobDisposition(withFailureDetails(failure, b.kubernetesFailureDetails(ctx, source, jobState, nil, nil)), jobExecutionStopped)}
 	}
 	return nil
-}
-
-func (b *KubernetesBackend) watchJob(ctx context.Context, jobName string) (watch.Interface, error) {
-	return retryKubernetesAPI(ctx, kubernetesAPIBackoff(), func() (watch.Interface, error) {
-		return openKubernetesWatch(ctx, kubernetesAPIRequestTimeout, func(watchCtx context.Context) (watch.Interface, error) {
-			return b.clientset.BatchV1().Jobs(b.config.Namespace).Watch(watchCtx, metav1.ListOptions{
-				FieldSelector: fmt.Sprintf("metadata.name=%s", jobName),
-			})
-		})
-	})
 }
 
 func kubernetesExecutionPodSelector(executionID string) string {

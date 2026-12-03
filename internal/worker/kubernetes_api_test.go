@@ -6,8 +6,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"syscall"
 	"testing"
@@ -22,9 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
-	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -226,57 +222,37 @@ func TestRequestJobExecutionStop(t *testing.T) {
 }
 
 func TestKubernetesAPIOperationsRetry(t *testing.T) {
-	for _, operation := range []string{"get", "list", "watch jobs", "delete"} {
+	for _, operation := range []string{"get", "list", "delete"} {
 		t.Run(operation, func(t *testing.T) {
 			ctx := context.Background()
 			job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "task", Namespace: "agents", UID: "original"}}
 			client := fake.NewSimpleClientset(job)
 			backend := &KubernetesBackend{config: KubernetesBackendConfig{Namespace: "agents"}, clientset: client}
 			calls := 0
-			if strings.HasPrefix(operation, "watch ") {
-				watcher := watch.NewRaceFreeFake()
-				defer watcher.Stop()
-				client.PrependWatchReactor(strings.TrimPrefix(operation, "watch "), func(k8stesting.Action) (bool, watch.Interface, error) {
-					calls++
-					if calls == 1 {
-						return true, nil, apierrors.NewServiceUnavailable("temporary")
-					}
-					return true, watcher, nil
-				})
-				got, err := backend.watchJob(ctx, job.Name)
-				if err != nil || got == nil {
-					t.Fatalf("watch=%v err=%v", got, err)
-				}
-				defer got.Stop()
-				watcher.Add(job)
-				if _, open := <-got.ResultChan(); !open {
-					t.Fatal("successful watch was closed by retry setup")
-				}
-			} else {
-				resourceName := "jobs"
-				if operation == "list" {
-					resourceName = "pods"
-				}
-				client.PrependReactor(operation, resourceName, func(k8stesting.Action) (bool, runtime.Object, error) {
-					calls++
-					if calls == 1 {
-						return true, nil, apierrors.NewServiceUnavailable("temporary")
-					}
-					return false, nil, nil
-				})
-				var err error
-				switch operation {
-				case "get":
-					_, err = backend.getTaskJob(ctx, job.Name)
-				case "list":
-					_, err = backend.listPods(ctx, kubernetesExecutionPodSelector("exec"))
-				case "delete":
-					err = backend.deleteTaskJob(ctx, job.Name, &job.UID)
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
+			resourceName := "jobs"
+			if operation == "list" {
+				resourceName = "pods"
 			}
+			client.PrependReactor(operation, resourceName, func(k8stesting.Action) (bool, runtime.Object, error) {
+				calls++
+				if calls == 1 {
+					return true, nil, apierrors.NewServiceUnavailable("temporary")
+				}
+				return false, nil, nil
+			})
+			var err error
+			switch operation {
+			case "get":
+				_, err = backend.getTaskJob(ctx, job.Name)
+			case "list":
+				_, err = backend.listPods(ctx, kubernetesExecutionPodSelector("exec"))
+			case "delete":
+				err = backend.deleteTaskJob(ctx, job.Name, &job.UID)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
 			if calls != 2 {
 				t.Fatalf("calls=%d, want 2", calls)
 			}
@@ -286,7 +262,7 @@ func TestKubernetesAPIOperationsRetry(t *testing.T) {
 
 func TestExecuteTaskStopsActiveJobOnFailure(t *testing.T) {
 	for _, noCleanup := range []bool{false, true} {
-		for _, failure := range []string{"unschedulable", "init exit", "watch forbidden", "patch forbidden"} {
+		for _, failure := range []string{"unschedulable", "init exit", "patch forbidden"} {
 			t.Run(failure+map[bool]string{false: "/cleanup", true: "/no cleanup"}[noCleanup], func(t *testing.T) {
 				client := fake.NewSimpleClientset()
 				jobWatch := watch.NewRaceFreeFake()
@@ -302,9 +278,6 @@ func TestExecuteTaskStopsActiveJobOnFailure(t *testing.T) {
 					return false, nil, nil
 				})
 				client.PrependWatchReactor("jobs", func(k8stesting.Action) (bool, watch.Interface, error) {
-					if failure == "watch forbidden" {
-						return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "jobs"}, created.Name, errors.New("denied"))
-					}
 					return true, jobWatch, nil
 				})
 				client.PrependWatchReactor("pods", func(k8stesting.Action) (bool, watch.Interface, error) {
@@ -355,110 +328,51 @@ func TestExecuteTaskStopsActiveJobOnFailure(t *testing.T) {
 	}
 }
 
-func TestOpenKubernetesWatch(t *testing.T) {
-	t.Run("bounds an HTTP connection stalled before response headers", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			<-r.Context().Done()
-		}))
-		defer server.Close()
-		client, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL})
-		if err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, err = openKubernetesWatch(ctx, 20*time.Millisecond, func(watchCtx context.Context) (watch.Interface, error) {
-			return client.BatchV1().Jobs("agents").Watch(watchCtx, metav1.ListOptions{})
-		})
-		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-			t.Fatalf("expected establishment deadline, got err=%v parent=%v", err, ctx.Err())
-		}
-	})
-
-	t.Run("successful stream outlives establishment budget until stopped", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			var streamCtx context.Context
-			fakeWatch := watch.NewRaceFreeFake()
-			defer fakeWatch.Stop()
-			watcher, err := openKubernetesWatch(context.Background(), time.Second, func(ctx context.Context) (watch.Interface, error) {
-				streamCtx = ctx
-				return fakeWatch, nil
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			time.Sleep(2 * time.Second)
-			if streamCtx.Err() != nil {
-				t.Fatalf("successful stream inherited establishment deadline: %v", streamCtx.Err())
-			}
-			watcher.Stop()
-			if streamCtx.Err() != context.Canceled || !fakeWatch.IsStopped() {
-				t.Fatal("Stop must cancel the stream context and stop the underlying watch")
-			}
-		})
-	})
-
-	t.Run("parent cancellation interrupts establishment", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		_, err := openKubernetesWatch(ctx, time.Minute, func(watchCtx context.Context) (watch.Interface, error) {
-			cancel()
-			<-watchCtx.Done()
-			return nil, watchCtx.Err()
-		})
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("err=%v", err)
-		}
-	})
-}
-
-func TestExecuteTaskRejectsReplacedJob(t *testing.T) {
-	for _, source := range []string{"watch", "poll"} {
-		t.Run(source, func(t *testing.T) {
+func TestExecuteTaskObservesJobDeletionAndReplacement(t *testing.T) {
+	for _, change := range []string{"deleted", "completed then deleted", "replaced"} {
+		t.Run(change, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				client := fake.NewSimpleClientset()
-				jobWatch := watch.NewRaceFreeFake()
-				podWatch := watch.NewRaceFreeFake()
-				defer jobWatch.Stop()
-				defer podWatch.Stop()
-				var created *batchv1.Job
-				client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
-					job := action.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
-					job.UID = "original"
-					created = job.DeepCopy()
+				backend, client, created, jobWatch := newKubernetesStandbyTestBackend(t, KubernetesBackendConfig{NoCleanup: true})
+				client.PrependReactor("patch", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+					t.Error("deleted or replacement Job must not be expired")
 					return false, nil, nil
 				})
-				client.PrependWatchReactor("jobs", func(k8stesting.Action) (bool, watch.Interface, error) {
-					replacement := created.DeepCopy()
+				done := executeTaskAsync(t.Context(), backend, &TaskParams{TaskID: "task", DockerImage: "ubuntu"})
+				job := awaitStandbyTestJob(t, created)
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if change == "replaced" {
+					replacement := job.DeepCopy()
 					replacement.UID = "replacement"
-					if err := client.Tracker().Update(batchv1.SchemeGroupVersion.WithResource("jobs"), replacement, "agents"); err != nil {
+					if err := client.Tracker().Update(batchv1.SchemeGroupVersion.WithResource("jobs"), replacement, standbyTestNamespace); err != nil {
 						t.Fatal(err)
 					}
-					if source == "watch" {
-						jobWatch.Modify(replacement)
+					jobWatch.Modify(replacement)
+				} else {
+					if err := client.Tracker().Delete(batchv1.SchemeGroupVersion.WithResource("jobs"), standbyTestNamespace, job.Name); err != nil {
+						t.Fatal(err)
 					}
-					return true, jobWatch, nil
-				})
-				client.PrependWatchReactor("pods", func(k8stesting.Action) (bool, watch.Interface, error) {
-					return true, podWatch, nil
-				})
-				client.PrependReactor("patch", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
-					t.Error("replacement Job must not be expired")
-					return false, nil, nil
-				})
-				backend := &KubernetesBackend{config: KubernetesBackendConfig{Namespace: "agents"}, clientset: client}
-				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-				defer cancel()
-				result := backend.ExecuteTask(ctx, &TaskParams{TaskID: "task", ExecutionID: "exec", DockerImage: "ubuntu:22.04"})
-				if result.Error == nil || !strings.Contains(result.Error.Error(), "was replaced while") {
-					t.Fatalf("expected replacement error, got %+v", result)
+					if change == "completed then deleted" {
+						job.Status.Conditions = []batchv1.JobCondition{standbyCompleteCondition()}
+					}
+					jobWatch.Delete(job)
 				}
-				retained, err := client.BatchV1().Jobs("agents").Get(context.Background(), created.Name, metav1.GetOptions{})
-				if err != nil || retained.UID != "replacement" {
-					t.Fatalf("replacement was affected: job=%v err=%v", retained, err)
+				result := awaitExecuteTaskResult(t, done)
+				if change == "completed then deleted" {
+					if result.Outcome != ExecuteOutcomeCompleted {
+						t.Fatalf("terminal deletion lost completed state: %+v", result)
+					}
+				} else if result.Error == nil || !strings.Contains(result.Error.Error(), "was "+change+" while") {
+					t.Fatalf("expected %s error, got %+v", change, result)
 				}
-				if !jobWatch.IsStopped() || !podWatch.IsStopped() {
-					t.Fatal("task watches must stop on exit")
+				if change == "replaced" {
+					retained, err := client.BatchV1().Jobs(standbyTestNamespace).Get(t.Context(), job.Name, metav1.GetOptions{})
+					if err != nil || retained.UID != "replacement" {
+						t.Fatalf("replacement was affected: job=%v err=%v", retained, err)
+					}
+				}
+				if !jobWatch.IsStopped() || backend.jobObservation != nil || backend.podObservation != nil {
+					t.Fatal("last task must stop shared observation")
 				}
 			})
 		})

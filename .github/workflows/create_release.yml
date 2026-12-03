@@ -55,6 +55,8 @@ jobs:
             **Docker image digest:** `${{ needs.build.outputs.image }}`
 
             `latest` was updated to this same image as part of this release. For production self-hosted workers, pin the immutable release tag or digest instead of `latest`.
+
+            **Kubernetes upgrade requirement:** Workers use shared Job and Pod informers. Custom service-account Roles must grant `list` and `watch` on `jobs` in the `batch` API group and on `pods` in the core API group. The Helm chart's Role already grants these permissions.
           files: artifacts/**/*
 
   update-homebrew-formula:

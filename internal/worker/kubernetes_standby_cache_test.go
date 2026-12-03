@@ -20,6 +20,7 @@ import (
 func TestKubernetesStandbyWatcherUsesCachedPodsFor100Jobs(t *testing.T) {
 	var objects []runtime.Object
 	var jobs []*batchv1.Job
+	jobsByName := make(map[string]*batchv1.Job)
 	for i := range 100 {
 		id := fmt.Sprintf("sb-%d", i)
 		job := standbyExitTestJob("warp-prewarm-"+id, fmt.Sprintf("job-%d", i), id, standbyFailedCondition("BackoffLimitExceeded"))
@@ -31,6 +32,7 @@ func TestKubernetesStandbyWatcherUsesCachedPodsFor100Jobs(t *testing.T) {
 		unowned.Status.ContainerStatuses[0].State.Terminated.Signal = 15
 		objects = append(objects, job, pod, unowned)
 		jobs = append(jobs, job)
+		jobsByName[job.Name] = job
 	}
 	taskPod := standbyExitTestPod("task-job", "task-job-uid", "", 7)
 	delete(taskPod.Labels, StandbyKubernetesLabel)
@@ -54,7 +56,7 @@ func TestKubernetesStandbyWatcherUsesCachedPodsFor100Jobs(t *testing.T) {
 		}
 		if index >= len(jobs) {
 			t.Errorf("unexpected duplicate Job deletion: %s", deletion.GetName())
-		} else if uid := deletion.GetDeleteOptions().Preconditions; uid == nil || uid.UID == nil || *uid.UID != jobs[index].UID {
+		} else if uid := deletion.GetDeleteOptions().Preconditions; uid == nil || uid.UID == nil || *uid.UID != jobsByName[deletion.GetName()].UID {
 			t.Errorf("deletion missing expected Job UID: %+v", deletion)
 		}
 		deleted = append(deleted, deletion.GetName())
@@ -74,17 +76,19 @@ func TestKubernetesStandbyWatcherUsesCachedPodsFor100Jobs(t *testing.T) {
 			}
 		})
 	}()
-	for _, job := range jobs {
-		jobWatch.Add(job)
-		jobWatch.Modify(job)
-		want := standbyExitReport{job.Labels[StandbyKubernetesLabel], 137, "job_failed"}
-		if got := awaitStandbyExit(t, received); got != want {
-			t.Fatalf("report = %+v, want %+v", got, want)
+	defer func() { cancel(); <-done }()
+	seen := make(map[string]bool)
+	for range jobs {
+		got := awaitStandbyExit(t, received)
+		if seen[got.sandboxID] || got.exitCode != 137 || got.reason != "job_failed" || jobsByName["warp-prewarm-"+got.sandboxID] == nil {
+			t.Fatalf("unexpected report: %+v", got)
 		}
+		seen[got.sandboxID] = true
+		jobWatch.Modify(jobsByName["warp-prewarm-"+got.sandboxID].DeepCopy())
 	}
 	waitFor(t, 2*time.Second, func() bool {
-		_, err := client.BatchV1().Jobs(standbyTestNamespace).Get(ctx, jobs[99].Name, metav1.GetOptions{})
-		return apierrors.IsNotFound(err)
+		remaining, err := client.BatchV1().Jobs(standbyTestNamespace).List(ctx, metav1.ListOptions{})
+		return err == nil && len(remaining.Items) == 0
 	})
 	cancel()
 	<-done
