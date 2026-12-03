@@ -1,0 +1,12 @@
+worker_id: my-worker
+backend:
+  command:
+    dispatch_command: python3 /opt/oz/dispatch.py
+    cancel_command: python3 /opt/oz/cancel.py
+    dispatch_timeout: 60s
+    environment:
+      - name: OZ_DISPATCH_URL
+        value: https://my-runtime.internal/oz/dispatch
+      - name: OZ_CANCEL_URL
+        value: https://my-runtime.internal/oz/cancel
+      - name: OZ_DISPATCH_AUTH_HEADER

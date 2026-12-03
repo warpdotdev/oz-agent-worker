@@ -1,0 +1,18 @@
+worker_id: my-worker
+cleanup: true
+max_concurrent_tasks: 4
+max_prewarmed_sandboxes: 2
+one_shot: false
+collect_task_logs: true
+idle_on_complete: 10m
+backend:
+  docker:
+    volumes:
+      - /srv/oz/cache:/cache:ro
+    image_pull_policy: IfNotPresent
+    sidecar_image_mappings:
+      docker.io/warpdotdev/warp-agent: registry.internal/warp-agent
+    environment:
+      - name: BUILD_MODE
+        value: debug
+      - name: MY_SECRET
