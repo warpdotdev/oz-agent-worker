@@ -1,0 +1,13 @@
+worker_id: my-worker
+cleanup: true
+max_concurrent_tasks: 1
+backend:
+  direct:
+    workspace_root: /srv/oz/workspaces
+    oz_path: /usr/local/bin/oz
+    setup_command: /opt/oz/setup.sh
+    teardown_command: /opt/oz/teardown.sh
+    environment:
+      - name: BUILD_MODE
+        value: debug
+      - name: MY_SECRET

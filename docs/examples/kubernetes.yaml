@@ -1,0 +1,56 @@
+worker_id: my-worker
+cleanup: true
+max_concurrent_tasks: 4
+backend:
+  kubernetes:
+    namespace: agents
+    kubeconfig: /path/to/kubeconfig
+    clientConfig:
+      QPS: 10
+      burst: 20
+    default_image: registry.internal/dev:approved
+    image_pull_policy: IfNotPresent
+    use_image_volumes: false
+    preflight_image: busybox:1.36
+    preflight_timeout: 5m
+    preflight_resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        cpu: 100m
+        memory: 64Mi
+    sidecar_image_mappings:
+      docker.io/warpdotdev/warp-agent: registry.internal/warp-agent
+    setup_command: /opt/oz/setup.sh
+    teardown_command: /opt/oz/teardown.sh
+    extra_labels:
+      team: platform
+    extra_annotations:
+      owner: platform
+    active_deadline_seconds: 28800
+    ttl_seconds_after_finished: 86400
+    task_volume:
+      base_size: 32Gi
+      size_per_compute_unit: 8Gi
+      storage_class: standard-rwo
+      paths: ["/workspace", "/home/agent", "/tmp"]
+    unschedulable_timeout: 10m
+    pod_template:
+      serviceAccountName: agent-task
+      imagePullSecrets:
+        - name: registry-credentials
+      nodeSelector:
+        kubernetes.io/os: linux
+      containers:
+        - name: task
+          resources:
+            requests:
+              cpu: "2"
+              memory: 4Gi
+          env:
+            - name: MY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: task-secrets
+                  key: api-key
