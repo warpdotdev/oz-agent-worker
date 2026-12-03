@@ -17,6 +17,9 @@ data:
     backend:
       kubernetes:
         namespace: {{ default .Release.Namespace .Values.kubernetesBackend.namespace | quote }}
+        clientConfig:
+          QPS: {{ .Values.kubernetesBackend.clientConfig.QPS }}
+          burst: {{ .Values.kubernetesBackend.clientConfig.burst }}
         {{- if .Values.kubernetesBackend.defaultImage }}
         default_image: {{ .Values.kubernetesBackend.defaultImage | quote }}
         {{- end }}

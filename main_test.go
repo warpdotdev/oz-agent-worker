@@ -17,6 +17,8 @@ import (
 func resetCLIForTest() {
 	CLI.ConfigFile = ""
 	CLI.Backend = ""
+	CLI.KubernetesQPS = 0
+	CLI.KubernetesBurst = 0
 	CLI.APIKey = ""
 	CLI.WorkerID = ""
 	CLI.WebSocketURL = ""
@@ -30,6 +32,40 @@ func resetCLIForTest() {
 	CLI.OneShot = false
 	CLI.CollectTaskLogs = nil
 	CLI.IdleOnComplete = ""
+}
+
+func TestKubernetesRateLimitConfig(t *testing.T) {
+	for _, cli := range []bool{false, true} {
+		t.Run(fmt.Sprint(cli), func(t *testing.T) {
+			resetCLIForTest()
+			t.Cleanup(resetCLIForTest)
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(file, []byte("worker_id: worker-a\nbackend:\n  kubernetes:\n    clientConfig:\n      QPS: 12.5\n      burst: 25\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.Load(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"--api-key=test"}
+			wantQPS, wantBurst := float32(12.5), 25
+			if cli {
+				args = append(args, "--kubernetes-qps=60.5", "--kubernetes-burst=120")
+				wantQPS, wantBurst = 60.5, 120
+			}
+			parser, err := kong.New(&CLI)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := parser.Parse(args); err != nil {
+				t.Fatal(err)
+			}
+			merged, err := mergeConfig(cfg)
+			if err != nil || merged.Kubernetes.ClientConfig.QPS != wantQPS || merged.Kubernetes.ClientConfig.Burst != wantBurst {
+				t.Fatalf("merged=%+v err=%v, want %v/%v", merged.Kubernetes, err, wantQPS, wantBurst)
+			}
+		})
+	}
 }
 
 func TestCollectTaskLogsConfig(t *testing.T) {

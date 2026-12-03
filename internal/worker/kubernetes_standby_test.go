@@ -332,8 +332,9 @@ func standbyExitTestJob(name, uid, sandboxID string, conditions ...batchv1.JobCo
 			Namespace: standbyTestNamespace,
 			UID:       k8stypes.UID(uid),
 			Labels: map[string]string{
-				StandbyKubernetesLabel:  sandboxID,
-				kubernetesWorkerIDLabel: "worker-a",
+				StandbyKubernetesLabel:    sandboxID,
+				kubernetesWorkerIDLabel:   "worker-a",
+				kubernetesWorkerHashLabel: kubernetesLabelHash("worker-a"),
 			},
 		},
 		Status: batchv1.JobStatus{Conditions: conditions},
@@ -411,11 +412,13 @@ func TestKubernetesStandbyWatcherReportsEachJobOnce(t *testing.T) {
 	jobWatch.Modify(first)
 	jobWatch.Add(second)
 
-	if got := awaitStandbyExit(t, reports); got != (standbyExitReport{"sb-1", 0, ""}) {
-		t.Fatalf("first report = %+v, want success for sb-1", got)
-	}
-	if got := awaitStandbyExit(t, reports); got != (standbyExitReport{"sb-2", 2, "job_failed"}) {
-		t.Fatalf("second report = %+v, want failure with exit 2 for sb-2", got)
+	want := map[string]standbyExitReport{"sb-1": {"sb-1", 0, ""}, "sb-2": {"sb-2", 2, "job_failed"}}
+	for range 2 {
+		got := awaitStandbyExit(t, reports)
+		if expected, ok := want[got.sandboxID]; !ok || got != expected {
+			t.Fatalf("unexpected report = %+v", got)
+		}
+		delete(want, got.sandboxID)
 	}
 	waitFor(t, 2*time.Second, func() bool {
 		_, firstErr := client.BatchV1().Jobs(standbyTestNamespace).Get(context.Background(), first.Name, metav1.GetOptions{})
@@ -483,33 +486,50 @@ func TestKubernetesStandbyWatcherCancellationStopsCleanup(t *testing.T) {
 
 func TestKubernetesStandbyWatcherReopensClosedWatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		job := standbyExitTestJob("warp-prewarm-sb-1", "job-1", "sb-1", standbyCompleteCondition())
+		job := standbyExitTestJob("warp-prewarm-sb-1", "job-1", "sb-1")
 		backend, client, _, _ := newKubernetesStandbyTestBackend(t, KubernetesBackendConfig{WorkerID: "worker-a"}, job,
 			standbyExitTestPod(job.Name, "job-1", "sb-1", 0))
 
-		closed := watch.NewRaceFreeFake()
-		closed.Stop()
-		live := watch.NewRaceFreeFake()
-		live.Add(job)
-		watches := []watch.Interface{closed, live}
+		first := watch.NewRaceFreeFake()
+		reopened := watch.NewRaceFreeFake()
+		defer reopened.Stop()
+		watchCalls := 0
 		client.PrependWatchReactor("jobs", func(k8stesting.Action) (bool, watch.Interface, error) {
-			next := watches[0]
-			if len(watches) > 1 {
-				watches = watches[1:]
+			watchCalls++
+			if watchCalls == 1 {
+				return true, first, nil
 			}
-			return true, next, nil
+			return true, reopened, nil
 		})
 
 		reports, cancel, done := startStandbyExitWatcher(backend)
 		defer cancel()
 
+		time.Sleep(time.Second)
 		synctest.Wait()
-		time.Sleep(kubernetesStandbyWatchRetryInterval)
+		completed := job.DeepCopy()
+		completed.Status.Conditions = []batchv1.JobCondition{standbyCompleteCondition()}
+		if err := client.Tracker().Update(batchv1.SchemeGroupVersion.WithResource("jobs"), completed, standbyTestNamespace); err != nil {
+			t.Fatal(err)
+		}
+		first.Error(&metav1.Status{Reason: metav1.StatusReasonExpired, Code: 410})
+		first.Stop()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
 		if got := awaitStandbyExit(t, reports); got != (standbyExitReport{"sb-1", 0, ""}) {
-			t.Fatalf("report = %+v, want success for sb-1 after reopen", got)
+			t.Fatalf("report = %+v, want success for sb-1 after relist", got)
 		}
 		cancel()
 		<-done
+		lists := 0
+		for _, action := range client.Actions() {
+			if action.Matches("list", "jobs") {
+				lists++
+			}
+		}
+		if lists < 2 || watchCalls < 2 {
+			t.Fatalf("Job LISTs=%d WATCHes=%d, want relist and reopened watch", lists, watchCalls)
+		}
 	})
 }
 

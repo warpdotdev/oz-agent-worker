@@ -100,7 +100,7 @@ func TestKubernetesConcurrentExecutionsSharePodWatchAndCache(t *testing.T) {
 		}()
 		var results []<-chan ExecuteResult
 		var taskPods []*corev1.Pod
-		for i := range 12 {
+		for i := range 144 {
 			id := fmt.Sprintf("execution-%d", i)
 			standby := i%2 == 1
 			pod := executionTestPod(backend, id, standby)
@@ -119,7 +119,7 @@ func TestKubernetesConcurrentExecutionsSharePodWatchAndCache(t *testing.T) {
 		before := len(client.Actions())
 		time.Sleep(2 * watchSafetyInterval)
 		synctest.Wait()
-		lists, watches, gets := 0, 0, 0
+		lists, watches, gets, jobLists, jobWatches := 0, 0, 0, 0, 0
 		for i, action := range client.Actions() {
 			if action.Matches("list", "pods") {
 				lists++
@@ -130,9 +130,15 @@ func TestKubernetesConcurrentExecutionsSharePodWatchAndCache(t *testing.T) {
 			if i >= before && action.Matches("get", "jobs") {
 				gets++
 			}
+			if action.Matches("list", "jobs") {
+				jobLists++
+			}
+			if action.Matches("watch", "jobs") {
+				jobWatches++
+			}
 		}
-		if lists != 1 || watches != 1 || gets < 24 {
-			t.Fatalf("Pod LISTs=%d WATCHes=%d, safety Job GETs=%d; want 1, 1, >=24", lists, watches, gets)
+		if lists != 1 || watches != 1 || gets != 0 || jobLists != 1 || jobWatches != 1 {
+			t.Fatalf("Pod LISTs=%d WATCHes=%d, safety Job GETs=%d, Job LISTs=%d WATCHes=%d; want 1, 1, 0, 1, 1", lists, watches, gets, jobLists, jobWatches)
 		}
 		cancelExits()
 		<-exitDone
@@ -182,7 +188,7 @@ func TestKubernetesConcurrentExecutionsSharePodWatchAndCache(t *testing.T) {
 				awaitExecuteTaskResult(t, result)
 			}
 		}
-		if backend.podObservation != nil {
+		if backend.podObservation != nil || backend.jobObservation != nil {
 			t.Fatal("last consumer did not stop shared observation")
 		}
 	})

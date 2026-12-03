@@ -78,6 +78,10 @@ worker:
 
 kubernetesBackend:
   namespace: ""
+  # Match client-go defaults; zero also uses these SDK defaults.
+  clientConfig:
+    QPS: 5
+    burst: 10
   defaultImage: ""
   imagePullPolicy: IfNotPresent
   # null auto-detects image-volume support with the startup preflight. Set true

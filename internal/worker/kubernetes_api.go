@@ -17,7 +17,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/apimachinery/pkg/watch"
 )
 
 const (
@@ -50,39 +49,6 @@ func jobDisposition(err error) jobFailureDisposition {
 
 func kubernetesAPIBackoff() wait.Backoff {
 	return wait.Backoff{Duration: time.Second, Factor: 2, Jitter: 0.1, Cap: 10 * time.Second, Steps: 6}
-}
-
-type cancellableKubernetesWatch struct {
-	watch.Interface
-	cancel context.CancelCauseFunc
-}
-
-func (w *cancellableKubernetesWatch) Stop() {
-	w.cancel(context.Canceled)
-	w.Interface.Stop()
-}
-
-func openKubernetesWatch(ctx context.Context, timeout time.Duration, open func(context.Context) (watch.Interface, error)) (watch.Interface, error) {
-	watchCtx, cancel := context.WithCancelCause(ctx)
-	// Only establishment is timed out; a successful stream lives until Stop or
-	// parent cancellation, rather than inheriting a short request deadline.
-	timer := time.AfterFunc(timeout, func() { cancel(context.DeadlineExceeded) })
-	watcher, err := open(watchCtx)
-	if !timer.Stop() {
-		cancel(context.DeadlineExceeded)
-	}
-	if cause := context.Cause(watchCtx); cause != nil {
-		if watcher != nil {
-			watcher.Stop()
-		}
-		cancel(cause)
-		return nil, cause
-	}
-	if err != nil {
-		cancel(err)
-		return nil, err
-	}
-	return &cancellableKubernetesWatch{Interface: watcher, cancel: cancel}, nil
 }
 
 func retryKubernetesAPI[T any](ctx context.Context, backoff wait.Backoff, operation func() (T, error)) (T, error) {

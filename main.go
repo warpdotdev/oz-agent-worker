@@ -30,6 +30,8 @@ var Version = "dev"
 var CLI struct {
 	ConfigFile              string   `help:"Path to YAML config file" type:"path"`
 	Backend                 string   `help:"Backend type (docker, direct, kubernetes, or command)" enum:"docker,direct,kubernetes,command," default:""`
+	KubernetesQPS           float32  `help:"Kubernetes API requests per second (0 uses the client-go default of 5)"`
+	KubernetesBurst         int      `help:"Kubernetes API request burst (0 uses the client-go default of 10)"`
 	APIKey                  string   `help:"API key for authentication" env:"WARP_API_KEY" required:""`
 	WorkerID                string   `help:"Worker host identifier (required via flag or config file)"`
 	WebSocketURL            string   `default:"wss://oz.warp.dev/api/v1/selfhosted/worker/ws" hidden:""`
@@ -217,6 +219,8 @@ func mergeConfig(fileConfig *config.FileConfig) (worker.Config, error) {
 		var (
 			namespace             string
 			kubeconfig            string
+			qps                   float32
+			burst                 int
 			defaultImage          string
 			imagePullPolicy       string
 			useImageVolumes       *bool
@@ -239,6 +243,8 @@ func mergeConfig(fileConfig *config.FileConfig) (worker.Config, error) {
 			kc := fileConfig.Backend.Kubernetes
 			namespace = kc.Namespace
 			kubeconfig = kc.Kubeconfig
+			qps = kc.ClientConfig.QPS
+			burst = kc.ClientConfig.Burst
 			defaultImage = kc.DefaultImage
 			imagePullPolicy = kc.ImagePullPolicy
 			useImageVolumes = kc.UseImageVolumes
@@ -317,10 +323,20 @@ func mergeConfig(fileConfig *config.FileConfig) (worker.Config, error) {
 			}
 		}
 
+		if CLI.KubernetesQPS != 0 {
+			qps = CLI.KubernetesQPS
+		}
+		if CLI.KubernetesBurst != 0 {
+			burst = CLI.KubernetesBurst
+		}
+		if qps < 0 || burst < 0 {
+			return worker.Config{}, fmt.Errorf("kubernetes QPS and burst must not be negative")
+		}
 		wc.Kubernetes = &worker.KubernetesBackendConfig{
 			WorkerID:              workerID,
 			Namespace:             namespace,
 			Kubeconfig:            kubeconfig,
+			ClientConfig:          worker.KubernetesClientConfig{QPS: qps, Burst: burst},
 			DefaultImage:          defaultImage,
 			ImagePullPolicy:       imagePullPolicy,
 			UseImageVolumes:       useImageVolumes,

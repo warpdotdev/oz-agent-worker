@@ -20,6 +20,7 @@ import (
 func TestKubernetesStandbyWatcherUsesCachedPodsFor100Jobs(t *testing.T) {
 	var objects []runtime.Object
 	var jobs []*batchv1.Job
+	jobsByName := make(map[string]*batchv1.Job)
 	for i := range 100 {
 		id := fmt.Sprintf("sb-%d", i)
 		job := standbyExitTestJob("warp-prewarm-"+id, fmt.Sprintf("job-%d", i), id, standbyFailedCondition("BackoffLimitExceeded"))
@@ -31,6 +32,7 @@ func TestKubernetesStandbyWatcherUsesCachedPodsFor100Jobs(t *testing.T) {
 		unowned.Status.ContainerStatuses[0].State.Terminated.Signal = 15
 		objects = append(objects, job, pod, unowned)
 		jobs = append(jobs, job)
+		jobsByName[job.Name] = job
 	}
 	taskPod := standbyExitTestPod("task-job", "task-job-uid", "", 7)
 	delete(taskPod.Labels, StandbyKubernetesLabel)
@@ -54,7 +56,7 @@ func TestKubernetesStandbyWatcherUsesCachedPodsFor100Jobs(t *testing.T) {
 		}
 		if index >= len(jobs) {
 			t.Errorf("unexpected duplicate Job deletion: %s", deletion.GetName())
-		} else if uid := deletion.GetDeleteOptions().Preconditions; uid == nil || uid.UID == nil || *uid.UID != jobs[index].UID {
+		} else if uid := deletion.GetDeleteOptions().Preconditions; uid == nil || uid.UID == nil || *uid.UID != jobsByName[deletion.GetName()].UID {
 			t.Errorf("deletion missing expected Job UID: %+v", deletion)
 		}
 		deleted = append(deleted, deletion.GetName())
@@ -74,17 +76,19 @@ func TestKubernetesStandbyWatcherUsesCachedPodsFor100Jobs(t *testing.T) {
 			}
 		})
 	}()
-	for _, job := range jobs {
-		jobWatch.Add(job)
-		jobWatch.Modify(job)
-		want := standbyExitReport{job.Labels[StandbyKubernetesLabel], 137, "job_failed"}
-		if got := awaitStandbyExit(t, received); got != want {
-			t.Fatalf("report = %+v, want %+v", got, want)
+	defer func() { cancel(); <-done }()
+	seen := make(map[string]bool)
+	for range jobs {
+		got := awaitStandbyExit(t, received)
+		if seen[got.sandboxID] || got.exitCode != 137 || got.reason != "job_failed" || jobsByName["warp-prewarm-"+got.sandboxID] == nil {
+			t.Fatalf("unexpected report: %+v", got)
 		}
+		seen[got.sandboxID] = true
+		jobWatch.Modify(jobsByName["warp-prewarm-"+got.sandboxID].DeepCopy())
 	}
 	waitFor(t, 2*time.Second, func() bool {
-		_, err := client.BatchV1().Jobs(standbyTestNamespace).Get(ctx, jobs[99].Name, metav1.GetOptions{})
-		return apierrors.IsNotFound(err)
+		remaining, err := client.BatchV1().Jobs(standbyTestNamespace).List(ctx, metav1.ListOptions{})
+		return err == nil && len(remaining.Items) == 0
 	})
 	cancel()
 	<-done
@@ -142,6 +146,62 @@ func TestKubernetesStandbyWatcherRefreshesStalePodStatus(t *testing.T) {
 	<-done
 	if lists != 2 {
 		t.Fatalf("Pod LISTs = %d, want initialization plus one live recovery", lists)
+	}
+}
+
+func TestKubernetesStandbyWatcherReportsTerminalJobDeletedBeforeDrain(t *testing.T) {
+	for _, condition := range []batchv1.JobCondition{standbyCompleteCondition(), standbyFailedCondition("BackoffLimitExceeded")} {
+		t.Run(string(condition.Type), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first := standbyExitTestJob("warp-prewarm-first", "first", "first", standbyCompleteCondition())
+				second := standbyExitTestJob("warp-prewarm-second", "second", "second")
+				active := standbyExitTestJob("warp-prewarm-active", "active", "active")
+				backend, _, _, jobWatch := newKubernetesStandbyTestBackend(t, KubernetesBackendConfig{WorkerID: "worker-a"},
+					first, second, active,
+					standbyExitTestPod(first.Name, string(first.UID), "first", 0),
+					standbyExitTestPod(second.Name, string(second.UID), "second", 42),
+				)
+				ctx, cancel := context.WithCancel(t.Context())
+				resume := make(chan struct{})
+				reports := make(chan standbyExitReport, 3)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					backend.WatchStandbyExits(ctx, func(id string, code int, reason string) {
+						reports <- standbyExitReport{id, code, reason}
+						if id == "first" {
+							select {
+							case <-resume:
+							case <-ctx.Done():
+							}
+						}
+					})
+				}()
+				defer func() { cancel(); <-done }()
+				if got := awaitStandbyExit(t, reports); got != (standbyExitReport{"first", 0, ""}) {
+					t.Fatalf("first report = %+v", got)
+				}
+				terminal := second.DeepCopy()
+				terminal.Status.Conditions = []batchv1.JobCondition{condition}
+				jobWatch.Modify(terminal)
+				jobWatch.Delete(terminal)
+				jobWatch.Delete(first)
+				jobWatch.Delete(active)
+				synctest.Wait()
+				close(resume)
+				wantReason := ""
+				if condition.Type == batchv1.JobFailed {
+					wantReason = "job_failed"
+				}
+				if got := awaitStandbyExit(t, reports); got != (standbyExitReport{"second", 42, wantReason}) {
+					t.Fatalf("deleted terminal Job report = %+v", got)
+				}
+				synctest.Wait()
+				if len(reports) != 0 {
+					t.Fatalf("unexpected reports for an already reported or active deleted Job: %v", <-reports)
+				}
+			})
+		})
 	}
 }
 
