@@ -814,9 +814,7 @@ func (b *KubernetesBackend) buildTaskPodSpec(initContainers []corev1.Container, 
 		if mainContainer.Lifecycle != nil {
 			tc.Lifecycle = mainContainer.Lifecycle
 		}
-		// Runner instance shape (carried on mainContainer.Resources) overrides the matching
-		// pod-template task-container resources per axis, preserving unrelated entries.
-		tc.Resources = mergeResourceRequirements(tc.Resources, mainContainer.Resources)
+		tc.Resources = taskResourceRequirements(mainContainer.Resources, tc.Resources)
 	} else {
 		podSpec.Containers = append(podSpec.Containers, mainContainer)
 	}
@@ -925,6 +923,21 @@ func mergeResourceRequirements(base, override corev1.ResourceRequirements) corev
 	return base
 }
 
+func taskResourceRequirements(shape, operator corev1.ResourceRequirements) corev1.ResourceRequirements {
+	resources := *shape.DeepCopy()
+	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+		_, hasRequest := operator.Requests[name]
+		_, hasLimit := operator.Limits[name]
+		// A template that declares either half of an axis owns both halves, so a
+		// server default cannot cap an operator request or exceed an operator limit.
+		if hasRequest || hasLimit {
+			delete(resources.Requests, name)
+			delete(resources.Limits, name)
+		}
+	}
+	return mergeResourceRequirements(resources, operator)
+}
+
 func workspaceVolume(sizeLimit *resource.Quantity) corev1.Volume {
 	volume := corev1.Volume{
 		Name: workspaceVolumeName(),
@@ -975,18 +988,18 @@ func (b *KubernetesBackend) taskWorkspaceVolume(shape *types.InstanceShape, labe
 }
 
 // taskComputeUnits returns the size of the task container in compute units, from the
-// resources it will run with: the pod_template task container's, overridden per axis by
-// the run's instance shape.
+// resources it will run with, including operator pod_template overrides.
 func (b *KubernetesBackend) taskComputeUnits(shape *types.InstanceShape) int64 {
 	var task corev1.Container
+	applyInstanceShapeToContainer(&task, shape)
 	if b.config.PodTemplate != nil {
 		for _, container := range b.config.PodTemplate.Containers {
 			if container.Name == kubernetesTaskContainerName {
-				task.Resources = *container.Resources.DeepCopy()
+				task.Resources = taskResourceRequirements(task.Resources, container.Resources)
+				break
 			}
 		}
 	}
-	applyInstanceShapeToContainer(&task, shape)
 	return computeUnits(task.Resources)
 }
 
