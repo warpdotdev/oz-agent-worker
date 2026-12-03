@@ -76,12 +76,11 @@ type DirectConfig struct {
 
 // KubernetesConfig holds Kubernetes-backend-specific configuration.
 type KubernetesConfig struct {
-	Namespace       string  `yaml:"namespace"`
-	Kubeconfig      string  `yaml:"kubeconfig"`
-	QPS             float32 `yaml:"qps" validate:"min=0"`
-	Burst           int     `yaml:"burst" validate:"min=0"`
-	DefaultImage    string  `yaml:"default_image" validate:"omitempty,no_whitespace"`
-	ImagePullPolicy string  `yaml:"image_pull_policy" validate:"omitempty,oneof=Always Never IfNotPresent"`
+	Namespace       string                 `yaml:"namespace"`
+	Kubeconfig      string                 `yaml:"kubeconfig"`
+	ClientConfig    KubernetesClientConfig `yaml:"clientConfig"`
+	DefaultImage    string                 `yaml:"default_image" validate:"omitempty,no_whitespace"`
+	ImagePullPolicy string                 `yaml:"image_pull_policy" validate:"omitempty,oneof=Always Never IfNotPresent"`
 	// UseImageVolumes is nil when support should be detected by the startup preflight.
 	UseImageVolumes       *bool             `yaml:"use_image_volumes"`
 	PreflightImage        string            `yaml:"preflight_image" validate:"omitempty,no_whitespace"`
@@ -114,6 +113,11 @@ type KubernetesConfig struct {
 	// PreflightResources holds optional cpu/memory requests and limits for the
 	// startup preflight Job containers.
 	PreflightResources *RawYAMLNode `yaml:"preflight_resources"`
+}
+
+type KubernetesClientConfig struct {
+	QPS   float32 `yaml:"QPS" validate:"min=0"`
+	Burst int     `yaml:"burst" validate:"min=0"`
 }
 
 // KubernetesTaskVolumeConfig describes the dedicated per-pod task volume. Sizes are

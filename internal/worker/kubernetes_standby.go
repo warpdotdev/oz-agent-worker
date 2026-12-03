@@ -95,19 +95,20 @@ func (b *KubernetesBackend) WatchStandbyExits(ctx context.Context, report func(s
 		case <-ctx.Done():
 			return
 		case <-subscription.updates:
-			for uid, job := range jobs.takePending(subscription) {
-				if job == nil {
-					delete(reported, uid)
-					continue
-				}
+			for uid, update := range jobs.takePending(subscription) {
+				job := update.job
 				sandboxID := job.Labels[StandbyKubernetesLabel]
-				if reported[job.UID] || sandboxID == "" || (!jobComplete(job) && !jobFailed(job)) {
-					continue
+				if !reported[uid] && sandboxID != "" && (jobComplete(job) || jobFailed(job)) {
+					reported[uid] = true
+					exitCode, reason := b.kubernetesStandbyExitStatus(ctx, job, pods)
+					report(sandboxID, exitCode, reason)
+					if !update.deleted {
+						b.kubernetesStandbyDeleteJob(ctx, job)
+					}
 				}
-				reported[job.UID] = true
-				exitCode, reason := b.kubernetesStandbyExitStatus(ctx, job, pods)
-				report(sandboxID, exitCode, reason)
-				b.kubernetesStandbyDeleteJob(ctx, job)
+				if update.deleted {
+					delete(reported, uid)
+				}
 			}
 		}
 	}

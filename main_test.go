@@ -40,7 +40,7 @@ func TestKubernetesRateLimitConfig(t *testing.T) {
 			resetCLIForTest()
 			t.Cleanup(resetCLIForTest)
 			file := filepath.Join(t.TempDir(), "config.yaml")
-			if err := os.WriteFile(file, []byte("worker_id: worker-a\nbackend:\n  kubernetes:\n    qps: 12.5\n    burst: 25\n"), 0600); err != nil {
+			if err := os.WriteFile(file, []byte("worker_id: worker-a\nbackend:\n  kubernetes:\n    clientConfig:\n      QPS: 12.5\n      burst: 25\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
 			cfg, err := config.Load(file)
@@ -61,7 +61,7 @@ func TestKubernetesRateLimitConfig(t *testing.T) {
 				t.Fatal(err)
 			}
 			merged, err := mergeConfig(cfg)
-			if err != nil || merged.Kubernetes.QPS != wantQPS || merged.Kubernetes.Burst != wantBurst {
+			if err != nil || merged.Kubernetes.ClientConfig.QPS != wantQPS || merged.Kubernetes.ClientConfig.Burst != wantBurst {
 				t.Fatalf("merged=%+v err=%v, want %v/%v", merged.Kubernetes, err, wantQPS, wantBurst)
 			}
 		})

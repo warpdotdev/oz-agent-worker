@@ -149,6 +149,62 @@ func TestKubernetesStandbyWatcherRefreshesStalePodStatus(t *testing.T) {
 	}
 }
 
+func TestKubernetesStandbyWatcherReportsTerminalJobDeletedBeforeDrain(t *testing.T) {
+	for _, condition := range []batchv1.JobCondition{standbyCompleteCondition(), standbyFailedCondition("BackoffLimitExceeded")} {
+		t.Run(string(condition.Type), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first := standbyExitTestJob("warp-prewarm-first", "first", "first", standbyCompleteCondition())
+				second := standbyExitTestJob("warp-prewarm-second", "second", "second")
+				active := standbyExitTestJob("warp-prewarm-active", "active", "active")
+				backend, _, _, jobWatch := newKubernetesStandbyTestBackend(t, KubernetesBackendConfig{WorkerID: "worker-a"},
+					first, second, active,
+					standbyExitTestPod(first.Name, string(first.UID), "first", 0),
+					standbyExitTestPod(second.Name, string(second.UID), "second", 42),
+				)
+				ctx, cancel := context.WithCancel(t.Context())
+				resume := make(chan struct{})
+				reports := make(chan standbyExitReport, 3)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					backend.WatchStandbyExits(ctx, func(id string, code int, reason string) {
+						reports <- standbyExitReport{id, code, reason}
+						if id == "first" {
+							select {
+							case <-resume:
+							case <-ctx.Done():
+							}
+						}
+					})
+				}()
+				defer func() { cancel(); <-done }()
+				if got := awaitStandbyExit(t, reports); got != (standbyExitReport{"first", 0, ""}) {
+					t.Fatalf("first report = %+v", got)
+				}
+				terminal := second.DeepCopy()
+				terminal.Status.Conditions = []batchv1.JobCondition{condition}
+				jobWatch.Modify(terminal)
+				jobWatch.Delete(terminal)
+				jobWatch.Delete(first)
+				jobWatch.Delete(active)
+				synctest.Wait()
+				close(resume)
+				wantReason := ""
+				if condition.Type == batchv1.JobFailed {
+					wantReason = "job_failed"
+				}
+				if got := awaitStandbyExit(t, reports); got != (standbyExitReport{"second", 42, wantReason}) {
+					t.Fatalf("deleted terminal Job report = %+v", got)
+				}
+				synctest.Wait()
+				if len(reports) != 0 {
+					t.Fatalf("unexpected reports for an already reported or active deleted Job: %v", <-reports)
+				}
+			})
+		})
+	}
+}
+
 func TestKubernetesStandbyWatcherBoundsUnsyncedCacheAndLiveLookup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		job := standbyExitTestJob("warp-prewarm-sb-1", "job-1", "sb-1", standbyFailedCondition("DeadlineExceeded"))

@@ -17,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -100,7 +101,7 @@ func TestKubernetesClientRateLimits(t *testing.T) {
 		wantBurst int
 		wantError bool
 	}{
-		{name: "defaults", wantQPS: 50, wantBurst: 100},
+		{name: "defaults", wantQPS: rest.DefaultQPS, wantBurst: rest.DefaultBurst},
 		{name: "configured", qps: 0.1, burst: 17, wantQPS: 0.1, wantBurst: 17},
 		{name: "negative QPS", qps: -1, wantError: true},
 		{name: "NaN QPS", qps: float32(math.NaN()), wantError: true},
@@ -129,7 +130,7 @@ func TestKubernetesClientRateLimits(t *testing.T) {
 			if err := os.WriteFile(kubeconfig, []byte(content), 0600); err != nil {
 				t.Fatal(err)
 			}
-			backend, err := NewKubernetesBackend(t.Context(), KubernetesBackendConfig{Kubeconfig: kubeconfig, UseImageVolumes: workerBoolPtr(false), QPS: tc.qps, Burst: tc.burst})
+			backend, err := NewKubernetesBackend(t.Context(), KubernetesBackendConfig{Kubeconfig: kubeconfig, UseImageVolumes: workerBoolPtr(false), ClientConfig: KubernetesClientConfig{QPS: tc.qps, Burst: tc.burst}})
 			if tc.wantError {
 				if err == nil || requests.Load() != 0 {
 					t.Fatalf("invalid limits must fail before contacting API: err=%v requests=%d", err, requests.Load())
@@ -140,8 +141,8 @@ func TestKubernetesClientRateLimits(t *testing.T) {
 				t.Fatal(err)
 			}
 			limiter := backend.clientset.(*kubernetes.Clientset).BatchV1().RESTClient().GetRateLimiter()
-			if limiter.QPS() != tc.wantQPS || backend.config.Burst != tc.wantBurst {
-				t.Fatalf("QPS=%v burst=%v, want %v/%v", limiter.QPS(), backend.config.Burst, tc.wantQPS, tc.wantBurst)
+			if limiter.QPS() != tc.wantQPS || backend.config.ClientConfig.Burst != tc.wantBurst {
+				t.Fatalf("QPS=%v burst=%v, want %v/%v", limiter.QPS(), backend.config.ClientConfig.Burst, tc.wantQPS, tc.wantBurst)
 			}
 			if tc.qps != 0 {
 				remaining := 0

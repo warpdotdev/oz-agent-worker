@@ -121,8 +121,7 @@ type KubernetesBackendConfig struct {
 	WorkerID              string
 	Namespace             string
 	Kubeconfig            string
-	QPS                   float32
-	Burst                 int
+	ClientConfig          KubernetesClientConfig
 	DefaultImage          string
 	ImagePullPolicy       string
 	UseImageVolumes       *bool
@@ -150,6 +149,11 @@ type KubernetesBackendConfig struct {
 	// requests and limits applied to startup preflight Job containers.
 	// Defaults: requests 10m CPU / 16Mi memory; limits 100m CPU / 64Mi memory.
 	PreflightResources *corev1.ResourceRequirements
+}
+
+type KubernetesClientConfig struct {
+	QPS   float32
+	Burst int
 }
 
 // KubernetesWorkspacePath is where the Kubernetes backend mounts the task workspace.
@@ -225,17 +229,17 @@ func NewKubernetesBackend(ctx context.Context, config KubernetesBackendConfig) (
 	if err != nil {
 		return nil, fmt.Errorf("failed to build Kubernetes client config: %w", err)
 	}
-	if config.QPS < 0 || math.IsNaN(float64(config.QPS)) || math.IsInf(float64(config.QPS), 0) || config.Burst < 0 {
+	if config.ClientConfig.QPS < 0 || math.IsNaN(float64(config.ClientConfig.QPS)) || math.IsInf(float64(config.ClientConfig.QPS), 0) || config.ClientConfig.Burst < 0 {
 		return nil, fmt.Errorf("kubernetes QPS must be finite and non-negative, and burst must not be negative")
 	}
-	if config.QPS == 0 {
-		config.QPS = 50
+	if config.ClientConfig.QPS == 0 {
+		config.ClientConfig.QPS = rest.DefaultQPS
 	}
-	if config.Burst == 0 {
-		config.Burst = 100
+	if config.ClientConfig.Burst == 0 {
+		config.ClientConfig.Burst = rest.DefaultBurst
 	}
-	clientConfig.QPS = config.QPS
-	clientConfig.Burst = config.Burst
+	clientConfig.QPS = config.ClientConfig.QPS
+	clientConfig.Burst = config.ClientConfig.Burst
 	clientset, err := kubernetes.NewForConfig(clientConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Kubernetes client: %w", err)

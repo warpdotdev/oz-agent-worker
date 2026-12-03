@@ -16,7 +16,12 @@ import (
 type kubernetesJobSubscription struct {
 	updates chan struct{}
 	deleted map[k8stypes.UID]*batchv1.Job
-	pending map[k8stypes.UID]*batchv1.Job
+	pending map[k8stypes.UID]kubernetesJobUpdate
+}
+
+type kubernetesJobUpdate struct {
+	job     *batchv1.Job
+	deleted bool
 }
 
 type kubernetesJobObservation struct {
@@ -76,9 +81,9 @@ func (b *KubernetesBackend) newJobInformer() cache.SharedIndexInformer {
 	return informer
 }
 
-// An empty name subscribes to all Jobs without retaining deleted objects.
+// An empty name subscribes to all Jobs and retains deletions until drained.
 func (j *kubernetesJobObservation) subscribe(name string) (*kubernetesJobSubscription, func()) {
-	subscription := &kubernetesJobSubscription{updates: make(chan struct{}, 1), deleted: make(map[k8stypes.UID]*batchv1.Job), pending: make(map[k8stypes.UID]*batchv1.Job)}
+	subscription := &kubernetesJobSubscription{updates: make(chan struct{}, 1), deleted: make(map[k8stypes.UID]*batchv1.Job), pending: make(map[k8stypes.UID]kubernetesJobUpdate)}
 	j.mu.Lock()
 	if j.subscribers[name] == nil {
 		j.subscribers[name] = make(map[*kubernetesJobSubscription]struct{})
@@ -87,7 +92,7 @@ func (j *kubernetesJobObservation) subscribe(name string) (*kubernetesJobSubscri
 	if name == "" {
 		for _, obj := range j.GetStore().List() {
 			job := obj.(*batchv1.Job)
-			subscription.pending[job.UID] = job
+			subscription.pending[job.UID] = kubernetesJobUpdate{job: job}
 		}
 	}
 	subscription.updates <- struct{}{}
@@ -118,10 +123,7 @@ func (j *kubernetesJobObservation) notify(obj interface{}, deleted bool) {
 				subscription.deleted[job.UID] = job
 			}
 			if name == "" {
-				subscription.pending[job.UID] = job
-				if deleted {
-					subscription.pending[job.UID] = nil
-				}
+				subscription.pending[job.UID] = kubernetesJobUpdate{job: job, deleted: deleted}
 			}
 			select {
 			case subscription.updates <- struct{}{}:
@@ -148,10 +150,10 @@ func (j *kubernetesJobObservation) deletedJob(subscription *kubernetesJobSubscri
 	return nil
 }
 
-func (j *kubernetesJobObservation) takePending(subscription *kubernetesJobSubscription) map[k8stypes.UID]*batchv1.Job {
+func (j *kubernetesJobObservation) takePending(subscription *kubernetesJobSubscription) map[k8stypes.UID]kubernetesJobUpdate {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	pending := subscription.pending
-	subscription.pending = make(map[k8stypes.UID]*batchv1.Job)
+	subscription.pending = make(map[k8stypes.UID]kubernetesJobUpdate)
 	return pending
 }

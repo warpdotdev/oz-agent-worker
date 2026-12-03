@@ -131,9 +131,11 @@ Kubernetes workers share Job and Pod informers across concurrent tasks. Custom
 service-account Roles must allow `list` and `watch` on `batch/jobs` and core
 `pods`; the Helm chart's Role already grants these permissions.
 
-The Kubernetes API client defaults to 50 requests per second with a burst of
-100. Set `backend.kubernetes.qps` and `backend.kubernetes.burst` in the config
-file, or `kubernetesBackend.qps` and `kubernetesBackend.burst` in Helm values.
+The Kubernetes API client uses client-go's defaults of 5 requests per second
+with a burst of 10. Set `backend.kubernetes.clientConfig.QPS` and
+`backend.kubernetes.clientConfig.burst` in the config file, or
+`kubernetesBackend.clientConfig.QPS` and `kubernetesBackend.clientConfig.burst`
+in Helm values.
 Nonzero CLI flags `--kubernetes-qps` and `--kubernetes-burst` override file
 settings. Zero or omitted settings use the defaults; negative values and
 non-finite QPS are rejected.
