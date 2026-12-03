@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path"
@@ -14,13 +15,42 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/moby/moby/client"
+	"github.com/warpdotdev/oz-agent-worker/internal/types"
 )
 
 const standbyTestContainerID = "standby-container"
 
 type standbyCreateSpec struct {
-	Labels map[string]string `json:"Labels"`
-	Env    []string          `json:"Env"`
+	Labels     map[string]string `json:"Labels"`
+	Env        []string          `json:"Env"`
+	HostConfig struct {
+		NanoCPUs int64
+		Memory   int64
+	}
+}
+
+func TestDockerTaskAndStandbyApplyResolvedShape(t *testing.T) {
+	for _, standby := range []bool{false, true} {
+		t.Run(fmt.Sprintf("standby=%t", standby), func(t *testing.T) {
+			engine := newStandbyLifecycleEngine(t, false)
+			backend := newStandbyDockerBackend(t, engine)
+			params := &TaskParams{
+				TaskID: "run", DockerImage: "task-image",
+				InstanceShape: &types.InstanceShape{Vcpus: 2, MemoryGb: 4},
+			}
+			if standby {
+				params.TaskID = ""
+				params.StandbyID = "sb-1"
+			}
+			result := backend.ExecuteTask(t.Context(), params)
+			if result.Outcome != ExecuteOutcomeCompleted || result.Error != nil {
+				t.Fatalf("ExecuteTask() = %+v", result)
+			}
+			if got := engine.createSpec.HostConfig; got.NanoCPUs != 2_000_000_000 || got.Memory != 4<<30 {
+				t.Fatalf("container resources = %+v, want 2 CPUs and 4Gi", got)
+			}
+		})
+	}
 }
 
 type standbyLifecycleEngine struct {

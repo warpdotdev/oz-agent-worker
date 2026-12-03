@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +26,41 @@ func durationPtr(value time.Duration) *time.Duration {
 	return &value
 }
 
+func TestKubernetesTaskAndStandbyRespectOperatorResources(t *testing.T) {
+	for _, standby := range []bool{false, true} {
+		t.Run(fmt.Sprintf("standby=%t", standby), func(t *testing.T) {
+			config := KubernetesBackendConfig{
+				Namespace: "agents", WorkerID: "worker-123",
+				PodTemplate: &corev1.PodSpec{Containers: []corev1.Container{{
+					Name: kubernetesTaskContainerName,
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+					},
+				}}},
+			}
+			params := &TaskParams{
+				TaskID: "task-1", DockerImage: "ubuntu:22.04",
+				InstanceShape: &types.InstanceShape{Vcpus: 2, MemoryGb: 4},
+			}
+			if standby {
+				params.TaskID = ""
+				params.StandbyID = "sb-1"
+			}
+			job := executeTaskWithConfigAndCaptureJob(t, config, params)
+			resources := job.Spec.Template.Spec.Containers[0].Resources
+			if cpu := resources.Requests[corev1.ResourceCPU]; cpu.Value() != 8 {
+				t.Fatalf("cpu request = %s, want operator's 8", cpu.String())
+			}
+			if _, ok := resources.Limits[corev1.ResourceCPU]; ok {
+				t.Fatal("operator request must not be capped by the default shape")
+			}
+			if memory := resources.Limits[corev1.ResourceMemory]; memory.Value() != 4<<30 {
+				t.Fatalf("memory limit = %s, want default 4Gi", memory.String())
+			}
+		})
+	}
+}
+
 func workerBoolPtr(value bool) *bool {
 	return &value
 }
@@ -46,6 +82,33 @@ func TestKubernetesTaskJobNameEmbedsFullRunIDAndExecSuffix(t *testing.T) {
 	}
 	if strings.ContainsAny(name, "_.") {
 		t.Fatalf("job name contains invalid DNS label characters: %q", name)
+	}
+}
+
+func TestTaskResourceRequirementsOperatorOwnsConfiguredAxis(t *testing.T) {
+	container := corev1.Container{}
+	applyInstanceShapeToContainer(&container, &types.InstanceShape{Vcpus: 2, MemoryGb: 4})
+	operator := corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:              resource.MustParse("1"),
+			corev1.ResourceEphemeralStorage: resource.MustParse("10Gi"),
+		},
+	}
+	got := taskResourceRequirements(container.Resources, operator)
+	if _, ok := got.Requests[corev1.ResourceCPU]; ok {
+		t.Fatal("operator CPU limit must not inherit a larger shape request")
+	}
+	if cpu := got.Limits[corev1.ResourceCPU]; cpu.Value() != 1 {
+		t.Fatalf("cpu limit = %s, want 1", cpu.String())
+	}
+	if memory := got.Requests[corev1.ResourceMemory]; memory.Value() != 4<<30 {
+		t.Fatalf("memory request = %s, want 4Gi", memory.String())
+	}
+	if storage := got.Limits[corev1.ResourceEphemeralStorage]; storage.Value() != 10<<30 {
+		t.Fatalf("storage limit = %s, want 10Gi", storage.String())
+	}
+	if cpu := container.Resources.Requests[corev1.ResourceCPU]; cpu.Value() != 2 {
+		t.Fatal("merging mutated the input shape")
 	}
 }
 
@@ -829,9 +892,7 @@ func TestMergeResourceRequirements(t *testing.T) {
 	}
 }
 
-// A runner instance shape must override the matching pod-template task-container
-// resources, while leaving unrelated entries from the template intact.
-func TestBuildTaskPodSpecRunnerShapeOverridesPodTemplateResources(t *testing.T) {
+func TestBuildTaskPodSpecPodTemplateOverridesRunnerShape(t *testing.T) {
 	backend := &KubernetesBackend{
 		config: KubernetesBackendConfig{
 			PodTemplate: &corev1.PodSpec{
@@ -866,17 +927,17 @@ func TestBuildTaskPodSpecRunnerShapeOverridesPodTemplateResources(t *testing.T) 
 	if tc == nil {
 		t.Fatal("expected task container")
 	}
-	if got := tc.Resources.Requests[corev1.ResourceCPU]; got.Value() != 4 {
-		t.Fatalf("cpu request = %d, want 4 (runner shape overrides template)", got.Value())
+	if got := tc.Resources.Requests[corev1.ResourceCPU]; got.MilliValue() != 500 {
+		t.Fatalf("cpu request = %s, want 500m", got.String())
 	}
-	if got := tc.Resources.Limits[corev1.ResourceCPU]; got.Value() != 4 {
-		t.Fatalf("cpu limit = %d, want 4 (runner shape overrides template)", got.Value())
+	if got := tc.Resources.Limits[corev1.ResourceCPU]; got.MilliValue() != 500 {
+		t.Fatalf("cpu limit = %s, want 500m", got.String())
 	}
-	if got := tc.Resources.Requests[corev1.ResourceMemory]; got.Value() != int64(16)<<30 {
-		t.Fatalf("memory request = %d, want %d", got.Value(), int64(16)<<30)
+	if got := tc.Resources.Requests[corev1.ResourceMemory]; got.Value() != int64(1)<<30 {
+		t.Fatalf("memory request = %s, want 1Gi", got.String())
 	}
-	if got := tc.Resources.Limits[corev1.ResourceMemory]; got.Value() != int64(16)<<30 {
-		t.Fatalf("memory limit = %d, want %d (runner shape adds a limit)", got.Value(), int64(16)<<30)
+	if _, ok := tc.Resources.Limits[corev1.ResourceMemory]; ok {
+		t.Fatal("operator memory request must not inherit a shape limit")
 	}
 }
 
@@ -1806,7 +1867,7 @@ func TestTaskWorkspaceVolumeSize(t *testing.T) {
 		{name: "no shape and no pod template is the base size", perUnit: "8Gi", want: "32Gi"},
 		{name: "shape scales the size", perUnit: "8Gi", shape: &types.InstanceShape{Vcpus: 2, MemoryGb: 4}, want: "48Gi"},
 		{name: "pod template resources scale the size without a shape", podTemplate: podTemplate, perUnit: "8Gi", want: "64Gi"},
-		{name: "shape overrides pod template resources", podTemplate: podTemplate, perUnit: "8Gi", shape: &types.InstanceShape{Vcpus: 1, MemoryGb: 2}, want: "40Gi"},
+		{name: "pod template overrides shape", podTemplate: podTemplate, perUnit: "8Gi", shape: &types.InstanceShape{Vcpus: 1, MemoryGb: 2}, want: "64Gi"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			backend := &KubernetesBackend{
