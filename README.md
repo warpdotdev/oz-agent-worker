@@ -1,7 +1,7 @@
 # oz-agent-worker
 
-Run Oz cloud agent tasks on your own infrastructure. The worker is a daemon that
-connects to Oz over WebSocket and executes assigned tasks using Docker, Direct
+Run Warp cloud agent tasks on your own infrastructure. The worker is a daemon that
+connects to Warp over WebSocket and executes assigned tasks using Docker, Direct
 (host processes), Kubernetes, or an operator-provided Command backend.
 
 ## Set up

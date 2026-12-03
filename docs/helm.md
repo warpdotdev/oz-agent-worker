@@ -177,12 +177,12 @@ The Deployment includes a default `exec` liveness probe that checks the worker p
 When the long-lived worker pod is terminated by normal Kubernetes disruption
 (for example Karpenter node consolidation), the Kubernetes backend preserves
 active task Jobs instead of deleting them during worker shutdown. This protects
-running Oz sessions from worker pod rotation as long as the task Job and task Pod
+running Warp sessions from worker pod rotation as long as the task Job and task Pod
 remain healthy. The default `worker.terminationGracePeriodSeconds` only needs to
 cover WebSocket close and metrics flush.
 
 This does not make task Pods disruption-proof. If Karpenter or another cluster
-operation evicts the node that is actually running the task Pod, the live Oz
+operation evicts the node that is actually running the task Pod, the live Warp
 session can still be interrupted because the process and any pod-local workspace
 state are on that task Pod. For stronger protection, schedule worker pods and
 task pods independently (for example with separate node pools, selectors,
