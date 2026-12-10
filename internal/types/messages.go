@@ -382,9 +382,23 @@ type AwsInferenceProvider struct {
 	Region   string `json:"region,omitempty"`
 }
 
+// TaskVisibility mirrors the run visibility reported by warp-server.
+type TaskVisibility string
+
+const (
+	TaskVisibilityTeam    TaskVisibility = "TEAM"
+	TaskVisibilityPrivate TaskVisibility = "PRIVATE"
+)
+
+// AllowsSharing reports whether the task uses the legacy sharing policy.
+func (v TaskVisibility) AllowsSharing() bool {
+	return v == "" || v == TaskVisibilityTeam
+}
+
 // Task represents an ambient agent job.
 type Task struct {
 	ID                  string              `json:"id"`
+	Visibility          TaskVisibility      `json:"visibility,omitempty"`
 	Title               string              `json:"title"`
 	Definition          TaskDefinition      `json:"task_definition"`
 	CreatedAt           time.Time           `json:"created_at"`
