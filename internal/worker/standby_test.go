@@ -185,6 +185,7 @@ func TestStandbyCapabilityHeader(t *testing.T) {
 	const docker = base + ",credential_proxy_v1"
 	const withStandbys = docker + ",prewarmed-sandboxes-v1"
 	supported := backendCapabilities{supportsStandbys: true}
+	proxyImage := &DockerBackendConfig{CredentialProxyImage: "oz-agent-worker:test"}
 
 	tests := []struct {
 		name         string
@@ -192,9 +193,10 @@ func TestStandbyCapabilityHeader(t *testing.T) {
 		config       Config
 		want         string
 	}{
-		{name: "backend supports standbys", capabilities: supported, want: withStandbys},
-		{name: "backend without standbys", want: docker},
-		{name: "one-shot mode", capabilities: supported, config: Config{OneShot: true}, want: docker},
+		{name: "backend supports standbys", capabilities: supported, config: Config{Docker: proxyImage}, want: withStandbys},
+		{name: "backend without standbys", config: Config{Docker: proxyImage}, want: docker},
+		{name: "one-shot mode", capabilities: supported, config: Config{OneShot: true, Docker: proxyImage}, want: docker},
+		{name: "Docker without a proxy image", config: Config{Docker: &DockerBackendConfig{}}, want: base},
 		{
 			name:         "direct backend with target dir",
 			capabilities: supported,

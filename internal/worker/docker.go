@@ -54,6 +54,9 @@ type DockerBackendConfig struct {
 	// empty value defaults to PullPolicyAlways, preserving the backend's original
 	// unconditional-pull behavior for installations that don't set it.
 	ImagePullPolicy string
+	// CredentialProxyImage runs `oz-agent-worker credential-proxy` for executions that use HTTP
+	// credentials. The worker does not support those executions when it is empty.
+	CredentialProxyImage string
 }
 
 type sidecarVolumeState struct {
@@ -303,7 +306,7 @@ func (b *DockerBackend) ExecuteTask(ctx context.Context, params *TaskParams) (re
 		archive, archiveErr := credentialProxyArchive(map[string][]byte{
 			"oz-credential-proxy/ca.pem":   proxyCA,
 			"oz-credential-proxy-start.sh": []byte(credentialProxyStartup),
-		})
+		}, 0)
 		if archiveErr != nil {
 			return executeError(archiveErr)
 		}

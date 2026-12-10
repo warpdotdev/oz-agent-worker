@@ -672,3 +672,18 @@ func TestMergeConfigMaxPrewarmedSandboxes(t *testing.T) {
 		})
 	}
 }
+
+func TestCredentialProxyImage(t *testing.T) {
+	tests := []struct {
+		configured, version, want string
+	}{
+		{version: "v1.2.3", want: "warpdotdev/oz-agent-worker:v1.2.3"},
+		{version: "dev"},
+		{configured: "registry.example/oz-agent-worker:pinned", version: "v1.2.3", want: "registry.example/oz-agent-worker:pinned"},
+	}
+	for _, tt := range tests {
+		if got := credentialProxyImage(tt.configured, tt.version); got != tt.want {
+			t.Errorf("credentialProxyImage(%q, %q) = %q, want %q", tt.configured, tt.version, got, tt.want)
+		}
+	}
+}

@@ -32,7 +32,6 @@ const CredentialProxyCapability = "credential_proxy_v1"
 // CredentialProxy grants one execution access to a private HTTP credential proxy.
 // ProxyToken is worker-only. SessionToken is the limited agent-facing credential.
 type CredentialProxy struct {
-	Image        string    `json:"image"`
 	ProxyToken   string    `json:"proxy_token"`
 	SessionToken string    `json:"session_token"`
 	ExpiresAt    time.Time `json:"expires_at"`

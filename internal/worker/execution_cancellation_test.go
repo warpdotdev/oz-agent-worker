@@ -364,7 +364,10 @@ func TestExecutionCancellationCapabilityHandshake(t *testing.T) {
 		_ = conn.Close()
 	}))
 	defer server.Close()
-	w := &Worker{ctx: context.Background(), config: Config{WebSocketURL: "ws" + strings.TrimPrefix(server.URL, "http")}}
+	w := &Worker{ctx: context.Background(), config: Config{
+		WebSocketURL: "ws" + strings.TrimPrefix(server.URL, "http"),
+		Docker:       &DockerBackendConfig{CredentialProxyImage: "oz-agent-worker:test"},
+	}}
 	conn, err := w.connect()
 	if err != nil {
 		t.Fatal(err)

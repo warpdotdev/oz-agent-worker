@@ -27,18 +27,22 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
+	"github.com/warpdotdev/oz-agent-worker/internal/credentialproxy"
 	"github.com/warpdotdev/oz-agent-worker/internal/types"
 )
 
-const credentialProxyImage = "infisical/cli:0.45.8@sha256:ef5cd9bef770e1d13acfa18414a65719a262c4b7681735086416852f1574d019"
 const credentialProxyCAPath = "/tmp/oz-credential-proxy/ca.pem"
 const credentialProxyBundlePath = "/tmp/oz-credential-proxy-roots.pem"
+const credentialProxyUser = "oz"
+
+// credentialProxyUID is the non-root user of the worker image, which must read the CA key.
+const credentialProxyUID = 10001
 
 func credentialProxyRedactions(proxy *types.CredentialProxy) map[string]string {
 	return map[string]string{
 		"PROXY_TOKEN":        proxy.ProxyToken,
 		"SESSION_TOKEN":      proxy.SessionToken,
-		"SESSION_BASIC_AUTH": base64.StdEncoding.EncodeToString([]byte("x-agent-vault:" + proxy.SessionToken)),
+		"SESSION_BASIC_AUTH": base64.StdEncoding.EncodeToString([]byte(credentialProxyUser + ":" + proxy.SessionToken)),
 	}
 }
 
@@ -98,7 +102,7 @@ func validateCredentialProxyAssignment(backend string, proxy *types.CredentialPr
 	if standbyID != "" || executionID == "" {
 		return errors.New("credential proxy requires a task execution, not a standby")
 	}
-	if proxy.Image != credentialProxyImage || proxy.ProxyToken == "" || !strings.HasPrefix(proxy.SessionToken, "agv_") ||
+	if proxy.ProxyToken == "" || !strings.HasPrefix(proxy.SessionToken, "agv_") ||
 		len(proxy.SessionToken) <= 4 || proxy.ProxyToken == proxy.SessionToken || !proxy.ExpiresAt.After(time.Now()) {
 		return errors.New("invalid credential proxy descriptor")
 	}
@@ -113,7 +117,8 @@ func validateCredentialProxyAssignment(backend string, proxy *types.CredentialPr
 	for _, entry := range env {
 		key, value, _ := strings.Cut(entry, "=")
 		switch strings.ToUpper(key) {
-		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO", "INFISICAL_AGENT_VAULT_PROXY_TOKEN", "INFISICAL_DOMAIN":
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO",
+			credentialproxy.EnvServerURL, credentialproxy.EnvProxyToken, credentialproxy.EnvSession:
 			return errors.New("credential proxy conflicts with a reserved environment variable")
 		}
 		if strings.Contains(value, proxy.ProxyToken) {
@@ -150,11 +155,11 @@ func newCredentialProxyCA(expires time.Time) (certPEM, keyPEM []byte, err error)
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), nil
 }
 
-func credentialProxyArchive(files map[string][]byte) (*bytes.Reader, error) {
+func credentialProxyArchive(files map[string][]byte, owner int) (*bytes.Reader, error) {
 	var out bytes.Buffer
 	tw := tar.NewWriter(&out)
 	if _, ok := files["oz-credential-proxy/ca.pem"]; ok {
-		if err := tw.WriteHeader(&tar.Header{Name: "oz-credential-proxy/", Mode: 0755, Typeflag: tar.TypeDir}); err != nil {
+		if err := tw.WriteHeader(&tar.Header{Name: "oz-credential-proxy/", Mode: 0755, Typeflag: tar.TypeDir, Uid: owner, Gid: owner}); err != nil {
 			return nil, err
 		}
 	}
@@ -163,7 +168,7 @@ func credentialProxyArchive(files map[string][]byte) (*bytes.Reader, error) {
 		if name == "ca-key.pem" {
 			mode = 0600
 		}
-		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: mode, Size: int64(len(data))}); err != nil {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: mode, Size: int64(len(data)), Uid: owner, Gid: owner}); err != nil {
 			return nil, err
 		}
 		if _, err := tw.Write(data); err != nil {
@@ -237,7 +242,7 @@ func probeCredentialAdapterStatus(ctx context.Context, httpClient *http.Client, 
 
 func probeCredentialAdapterDiagnostic(ctx context.Context, httpClient *http.Client, domain *url.URL, token string) (int, string) {
 	u := *domain
-	u.Path = "/api/v1/agent-vault/proxy/ready"
+	u.Path = credentialproxy.ReadyCheckPath
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return 0, "request"
@@ -305,6 +310,9 @@ func (b *DockerBackend) startCredentialProxy(ctx context.Context, params *TaskPa
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	proxy := params.CredentialProxy
+	if b.config.CredentialProxyImage == "" {
+		return nil, errors.New("credential proxy image is not configured")
+	}
 	domain, err := credentialProxyDomain(proxy, b.config.ServerRootURL)
 	if err != nil {
 		return nil, err
@@ -329,16 +337,21 @@ func (b *DockerBackend) startCredentialProxy(ctx context.Context, params *TaskPa
 		return nil, errors.New("credential proxy network creation failed")
 	}
 	r.networkID = netResult.ID
-	if err := b.prepareImage(ctx, proxy.Image, b.getRegistryAuth(ctx, proxy.Image), nil); err != nil {
+	image := b.config.CredentialProxyImage
+	if err := b.prepareImage(ctx, image, b.getRegistryAuth(ctx, image), nil); err != nil {
 		return nil, errors.New("credential proxy image preparation failed")
 	}
 	r.proxyID = "oz-proxy-" + uuid.NewString()
 	created, err := b.dockerClient.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Name: r.proxyID,
 		Config: &container.Config{
-			Image: proxy.Image, Labels: labels,
-			Env: []string{"INFISICAL_DOMAIN=" + domain.String(), "INFISICAL_AGENT_VAULT_PROXY_TOKEN=" + proxy.ProxyToken},
-			Cmd: []string{"agent-vault", "proxy", "--telemetry=false", "--listen-host", "0.0.0.0", "--ca-cert", "/tmp/ca.pem", "--ca-key", "/tmp/ca-key.pem"},
+			Image: image, Labels: labels,
+			Env: []string{
+				credentialproxy.EnvServerURL + "=" + domain.String(),
+				credentialproxy.EnvProxyToken + "=" + proxy.ProxyToken,
+				credentialproxy.EnvSession + "=" + proxy.SessionToken,
+			},
+			Cmd: []string{credentialproxy.Command},
 		},
 		HostConfig: &container.HostConfig{
 			NetworkMode: container.NetworkMode(r.networkID),
@@ -351,7 +364,7 @@ func (b *DockerBackend) startCredentialProxy(ctx context.Context, params *TaskPa
 		return nil, errors.New("credential proxy container creation failed")
 	}
 	r.proxyID = created.ID
-	archive, err := credentialProxyArchive(map[string][]byte{"ca.pem": cert, "ca-key.pem": privateKey})
+	archive, err := credentialProxyArchive(map[string][]byte{"ca.pem": cert, "ca-key.pem": privateKey}, credentialProxyUID)
 	if err != nil {
 		return nil, err
 	}
@@ -361,21 +374,20 @@ func (b *DockerBackend) startCredentialProxy(ctx context.Context, params *TaskPa
 	if _, err := b.dockerClient.ContainerStart(ctx, r.proxyID, client.ContainerStartOptions{}); err != nil {
 		return nil, errors.New("credential proxy start failed")
 	}
-	if err := b.waitCredentialProxyListener(ctx, r.proxyID, proxy.SessionToken); err != nil {
+	if err := b.waitCredentialProxyListener(ctx, r.proxyID); err != nil {
 		return nil, err
 	}
 	return cert, nil
 }
 
-func (b *DockerBackend) waitCredentialProxyListener(ctx context.Context, id, session string) error {
+func (b *DockerBackend) waitCredentialProxyListener(ctx context.Context, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		exec, err := b.dockerClient.ExecCreate(ctx, id, client.ExecCreateOptions{
-			Cmd: []string{"/bin/infisical", "agent-vault", "run", "--no-skills", "--no-mcp-servers", "--telemetry=false", "--", "/bin/true"},
-			Env: []string{"INFISICAL_AGENT_VAULT_SESSION_TOKEN=" + session, "INFISICAL_AGENT_VAULT_PROXY_ADDRESS=127.0.0.1:17323"},
+			Cmd: []string{"test", "-f", credentialproxy.ReadyPath},
 		})
 		if err == nil {
 			_, err = b.dockerClient.ExecStart(ctx, exec.ID, client.ExecStartOptions{Detach: true})
@@ -405,7 +417,7 @@ func (b *DockerBackend) waitCredentialProxyListener(ctx context.Context, id, ses
 }
 
 func credentialProxyAgentEnv(proxy *types.CredentialProxy, controlURLs []string) []string {
-	proxyURL := (&url.URL{Scheme: "http", Host: "credential-proxy:17323", User: url.UserPassword("x-agent-vault", proxy.SessionToken)}).String()
+	proxyURL := (&url.URL{Scheme: "http", Host: fmt.Sprintf("credential-proxy:%d", credentialproxy.Port), User: url.UserPassword(credentialProxyUser, proxy.SessionToken)}).String()
 	noProxy := []string{"localhost", "127.0.0.1", "::1", "app.warp.dev", "staging-app.warp.dev", "oz.warp.dev", "api.warp.dev"}
 	for _, raw := range controlURLs {
 		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {

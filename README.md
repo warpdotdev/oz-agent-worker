@@ -54,8 +54,13 @@ containers. When omitted, Docker uses its default networking. A missing network
 fails task startup; the worker does not create it or fall back to another network.
 Sidecar image-materialization containers keep their existing networking.
 
-For local GitHub credential brokering through Infisical, see the
-[Agent Vault PoC](examples/infisical-agent-vault/README.md).
+An execution that uses HTTP proxy credentials starts a credential proxy
+container next to the task container. The proxy runs
+`oz-agent-worker credential-proxy` from the worker's release image
+(`warpdotdev/oz-agent-worker:<version>`). To use a mirror, set
+`--credential-proxy-image` or `OZ_CREDENTIAL_PROXY_IMAGE`. Development builds
+have no default image. Until you set one, the worker does not accept these
+executions.
 
 `backend.docker.sidecar_image` is a legacy shorthand for mapping the official
 `docker.io/warpdotdev/warp-agent` repository to a custom image. Prefer

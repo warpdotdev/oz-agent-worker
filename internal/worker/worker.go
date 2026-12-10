@@ -343,7 +343,7 @@ func (w *Worker) connect() (*websocket.Conn, error) {
 	headers := make(map[string][]string)
 	headers["Authorization"] = []string{fmt.Sprintf("Bearer %s", w.config.APIKey)}
 	capabilities := []string{executionCancellationCapability}
-	if w.config.BackendType == "" || w.config.BackendType == "docker" {
+	if (w.config.BackendType == "" || w.config.BackendType == "docker") && w.config.Docker != nil && w.config.Docker.CredentialProxyImage != "" {
 		capabilities = append(capabilities, types.CredentialProxyCapability)
 	}
 	if w.standbysSupported() {

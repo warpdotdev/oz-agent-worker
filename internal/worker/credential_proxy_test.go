@@ -23,12 +23,15 @@ import (
 	"time"
 
 	"github.com/moby/moby/api/types/container"
+	"github.com/warpdotdev/oz-agent-worker/internal/credentialproxy"
 	"github.com/warpdotdev/oz-agent-worker/internal/types"
 )
 
+const testCredentialProxyImage = "oz-agent-worker:test"
+
 func testCredentialProxy() *types.CredentialProxy {
 	return &types.CredentialProxy{
-		Image: credentialProxyImage, ProxyToken: "synthetic-worker-only-capability",
+		ProxyToken:   "synthetic-worker-only-capability",
 		SessionToken: "agv_synthetic-session", ExpiresAt: time.Now().Add(time.Hour), Domain: "https://control.example",
 	}
 }
@@ -60,7 +63,7 @@ func TestCredentialProxyAssignmentForwardingAndWire(t *testing.T) {
 	if err := json.Unmarshal(parsed["credential_proxy"], &descriptor); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"image", "proxy_token", "session_token", "expires_at", "domain"} {
+	for _, key := range []string{"proxy_token", "session_token", "expires_at", "domain"} {
 		if _, ok := descriptor[key]; !ok {
 			t.Errorf("descriptor missing wire field %s", key)
 		}
@@ -110,6 +113,7 @@ func TestDockerCredentialProxyAuthorityBounds(t *testing.T) {
 				e := &credentialProxyEngine{t: t, creates: make(map[string]proxyCreateSpec), archives: make(map[string]map[string][]byte), agentStarted: make(chan struct{}), proxyExit: make(chan struct{}), agentBlock: true}
 				b := newStandbyDockerBackend(t, e)
 				b.config.NoCleanup = true
+				b.config.CredentialProxyImage = testCredentialProxyImage
 				b.credentialProxyTransport = credentialProxyRoundTripper(func(r *http.Request) (*http.Response, error) {
 					select {
 					case <-e.agentStarted:
@@ -168,7 +172,6 @@ func TestCredentialProxyValidation(t *testing.T) {
 		{name: "command", backend: "command", execution: "exec"},
 		{name: "standby", execution: "exec", standby: "sb"},
 		{name: "missing execution"},
-		{name: "mutable image", execution: "exec", change: func(p *types.CredentialProxy) { p.Image = "infisical/cli:latest" }},
 		{name: "missing private cap", execution: "exec", change: func(p *types.CredentialProxy) { p.ProxyToken = "" }},
 		{name: "wrong session prefix", execution: "exec", change: func(p *types.CredentialProxy) { p.SessionToken = "wrong" }},
 		{name: "same authority", execution: "exec", change: func(p *types.CredentialProxy) { p.ProxyToken = p.SessionToken }},
@@ -180,6 +183,7 @@ func TestCredentialProxyValidation(t *testing.T) {
 		{name: "proxy env", execution: "exec", env: []string{"https_proxy=http://other"}},
 		{name: "trust env", execution: "exec", env: []string{"SSL_CERT_FILE=/other"}},
 		{name: "private cap in env", execution: "exec", env: []string{"OTHER=synthetic-worker-only-capability"}},
+		{name: "proxy setting in env", execution: "exec", env: []string{credentialproxy.EnvProxyToken + "=other"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -239,7 +243,7 @@ func TestCredentialProxyCAAndAgentEnvironment(t *testing.T) {
 		}
 	}
 	joined := strings.Join(env, "\n")
-	for _, want := range []string{"HTTP_PROXY=http://x-agent-vault:agv_synthetic-session@credential-proxy:17323", "https_proxy=", "control.example", "sharing.example", "CURL_CA_BUNDLE="} {
+	for _, want := range []string{"HTTP_PROXY=http://oz:agv_synthetic-session@credential-proxy:17323", "https_proxy=", "control.example", "sharing.example", "CURL_CA_BUNDLE="} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("agent env missing %s", want)
 		}
@@ -283,7 +287,7 @@ func (e *credentialProxyEngine) RoundTrip(r *http.Request) (*http.Response, erro
 			return nil, err
 		}
 		id := "agent"
-		if spec.Image == credentialProxyImage {
+		if spec.Image == testCredentialProxyImage {
 			id = "proxy"
 		}
 		e.creates[id] = spec
@@ -308,8 +312,8 @@ func (e *credentialProxyEngine) RoundTrip(r *http.Request) (*http.Response, erro
 				return nil, err
 			}
 			files[h.Name] = data
-			if h.Name == "ca-key.pem" && h.Mode != 0600 {
-				e.t.Error("proxy private key is not private")
+			if h.Name == "ca-key.pem" && (h.Mode != 0600 || h.Uid != credentialProxyUID) {
+				e.t.Error("proxy private key is not private to the proxy user")
 			}
 		}
 		e.archives[id] = files
@@ -363,9 +367,10 @@ func newCredentialProxyTest(t *testing.T) (*DockerBackend, *credentialProxyEngin
 	t.Helper()
 	e := &credentialProxyEngine{t: t, creates: make(map[string]proxyCreateSpec), archives: make(map[string]map[string][]byte), agentStarted: make(chan struct{}), proxyExit: make(chan struct{})}
 	b := newStandbyDockerBackend(t, e)
+	b.config.CredentialProxyImage = testCredentialProxyImage
 	p := testCredentialProxy()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/agent-vault/proxy/ready" || r.Header.Get("Authorization") != "Bearer "+p.ProxyToken {
+		if r.URL.Path != credentialproxy.ReadyCheckPath || r.Header.Get("Authorization") != "Bearer "+p.ProxyToken {
 			t.Error("readiness used wrong path or capability")
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -393,8 +398,13 @@ func TestDockerCredentialProxyResources(t *testing.T) {
 			if proxy.HostConfig.Memory != 256<<20 || proxy.HostConfig.NanoCPUs != 1e9 || len(proxy.HostConfig.PortBindings) != 0 || len(proxy.HostConfig.Binds) != 0 {
 				t.Fatal("proxy resource isolation is incorrect")
 			}
-			if len(proxy.Env) != 2 || !strings.Contains(strings.Join(proxy.Env, "\n"), "INFISICAL_DOMAIN=") {
+			proxyEnv := strings.Join(proxy.Env, "\n")
+			if len(proxy.Env) != 3 || !strings.Contains(proxyEnv, credentialproxy.EnvServerURL+"="+params.CredentialProxy.Domain) ||
+				!strings.Contains(proxyEnv, credentialproxy.EnvProxyToken+"="+params.CredentialProxy.ProxyToken) {
 				t.Fatal("proxy has unexpected environment")
+			}
+			if !reflect.DeepEqual([]string(proxy.Cmd), []string{credentialproxy.Command}) {
+				t.Fatalf("proxy command = %v", proxy.Cmd)
 			}
 			if proxy.HostConfig.NetworkMode != "private-network" || agent.HostConfig.NetworkMode != "private-network" {
 				t.Fatal("execution does not use its own network")
@@ -423,6 +433,17 @@ func TestDockerCredentialProxyResources(t *testing.T) {
 				t.Fatal("NoCleanup task retention changed")
 			}
 		})
+	}
+}
+
+func TestDockerCredentialProxyRequiresImage(t *testing.T) {
+	b, e, params := newCredentialProxyTest(t)
+	b.config.CredentialProxyImage = ""
+	if result := b.ExecuteTask(context.Background(), params); result.Error == nil {
+		t.Fatal("execution without a proxy image succeeded")
+	}
+	if len(e.creates) != 0 {
+		t.Fatal("containers were created without a proxy image")
 	}
 }
 

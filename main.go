@@ -14,6 +14,7 @@ import (
 	"github.com/distribution/reference"
 	"github.com/warpdotdev/oz-agent-worker/internal/common"
 	"github.com/warpdotdev/oz-agent-worker/internal/config"
+	"github.com/warpdotdev/oz-agent-worker/internal/credentialproxy"
 	"github.com/warpdotdev/oz-agent-worker/internal/log"
 	"github.com/warpdotdev/oz-agent-worker/internal/metrics"
 	"github.com/warpdotdev/oz-agent-worker/internal/worker"
@@ -45,11 +46,19 @@ var CLI struct {
 	CollectTaskLogs         *bool    `help:"Collect per-task logs requested by the server (default: true)" env:"OZ_COLLECT_TASK_LOGS"`
 	IdleOnComplete          string   `help:"How long to keep the oz agent alive after a task completes, for follow-ups (e.g. 45m, 10m, 0s). Defaults to 45m when not set."`
 	SessionSharingServerURL string   `help:"Session sharing server WebSocket URL to pass through to the oz CLI (e.g. ws://127.0.0.1:8081)" hidden:""`
+	CredentialProxyImage    string   `help:"Image that runs the credential proxy for each execution (Docker backend). Defaults to this release's worker image." env:"OZ_CREDENTIAL_PROXY_IMAGE"`
 }
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if len(os.Args) == 2 && os.Args[1] == credentialproxy.Command {
+		if err := credentialproxy.Run(ctx, os.Getenv, os.Stdout); err != nil {
+			log.Fatalf(ctx, "Credential proxy stopped: %v", err)
+		}
+		return
+	}
 
 	kong.Parse(&CLI,
 		kong.Name("oz-agent-worker"),
@@ -412,11 +421,12 @@ func mergeConfig(fileConfig *config.FileConfig) (worker.Config, error) {
 		volumes = append(volumes, CLI.Volumes...)
 
 		wc.Docker = &worker.DockerBackendConfig{
-			NoCleanup:       noCleanup,
-			Volumes:         volumes,
-			Env:             mergedEnv,
-			ImagePullPolicy: imagePullPolicy,
-			Network:         network,
+			NoCleanup:            noCleanup,
+			Volumes:              volumes,
+			Env:                  mergedEnv,
+			ImagePullPolicy:      imagePullPolicy,
+			Network:              network,
+			CredentialProxyImage: credentialProxyImage(CLI.CredentialProxyImage, Version),
 		}
 	}
 
@@ -446,6 +456,15 @@ func mergeConfig(fileConfig *config.FileConfig) (worker.Config, error) {
 		return worker.Config{}, fmt.Errorf("invalid backend.%s.sidecar_image_mappings: %w", backendType, err)
 	}
 	return wc, nil
+}
+
+// credentialProxyImage returns the configured proxy image, or the published worker image for this
+// release. Development builds have no published image, so they need explicit configuration.
+func credentialProxyImage(configured, version string) string {
+	if configured != "" || version == "" || version == "dev" {
+		return configured
+	}
+	return "warpdotdev/oz-agent-worker:" + version
 }
 
 // withACPSidecarFallbacks returns mappings with an entry added for each official ACP
