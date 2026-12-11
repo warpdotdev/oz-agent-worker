@@ -490,6 +490,16 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 
 	pods, releasePods := b.acquirePodObservation(ctx)
 	defer releasePods()
+	syncCtx, cancelSync := context.WithTimeout(ctx, kubernetesAPIRequestTimeout)
+	synced := cache.WaitForCacheSync(syncCtx.Done(), pods.HasSynced)
+	cancelSync()
+	if !synced {
+		if ctx.Err() != nil {
+			return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonTaskCancelled, ctx.Err()))
+		}
+		failure := newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonPodWatch, fmt.Errorf("failed to sync Pod cache before creating Job %s", jobName))
+		return executeError(withFailureDetails(failure, buildKubernetesFailureDetails(kubernetesFailureSourcePodWatch, job, nil, nil, nil)))
+	}
 	doneJobCreate := params.SetupEvents.startPhase(ctx, SetupEventJobCreate)
 	createdJob, err := b.clientset.BatchV1().Jobs(b.config.Namespace).Create(ctx, job, metav1.CreateOptions{})
 	if err != nil {
@@ -501,6 +511,7 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 	doneJobCreate(false)
 	podUpdates, unsubscribe := pods.subscribe(createdJob.UID)
 	defer unsubscribe()
+	pods.seedFromCache(createdJob.UID)
 
 	// Derive the remaining setup phases (scheduling, sidecar prep, setup
 	// command, task container start) from cached pod status snapshots.
@@ -569,16 +580,6 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 		logStreams.finish(finalCtx)
 	}()
 
-	syncCtx, cancelSync := context.WithTimeout(ctx, kubernetesAPIRequestTimeout)
-	synced := cache.WaitForCacheSync(syncCtx.Done(), pods.HasSynced)
-	cancelSync()
-	if !synced {
-		if ctx.Err() != nil {
-			return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonTaskCancelled, ctx.Err()))
-		}
-		failure := newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonPodWatch, fmt.Errorf("failed to sync Pod cache for Job %s", jobName))
-		return executeError(withFailureDetails(failure, b.kubernetesFailureDetails(ctx, kubernetesFailureSourcePodWatch, job, nil, nil)))
-	}
 	safetyTicker := time.NewTicker(watchSafetyInterval)
 	defer safetyTicker.Stop()
 
@@ -612,13 +613,20 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 			}
 
 		case <-podUpdates:
+			jobState := jobs.job(b.config.Namespace + "/" + jobName)
+			if jobState != nil && jobState.UID == createdJob.UID {
+				job = jobState
+				if result := b.handleJobStateAt(ctx, jobState, params.TaskID, podSelector, kubernetesFailureSourcePodWatch, pods); result != nil {
+					return result.outcome()
+				}
+			}
 			cachedPods := pods.podsForJob(createdJob.UID)
 			for i := range cachedPods {
 				setupPhases.observePod(ctx, &cachedPods[i])
 				logStreams.observePod(&cachedPods[i])
 			}
-			if failure := b.detectPodFailureAt(ctx, cachedPods, job, kubernetesFailureSourcePodWatch); failure != nil {
-				b.refreshFailureJobDetails(failure, jobs.job(b.config.Namespace+"/"+jobName), createdJob.UID)
+			if failure := b.detectObservedPodFailure(ctx, cachedPods, job, kubernetesFailureSourcePodWatch, pods); failure != nil {
+				b.refreshFailureJobDetails(failure, jobState, createdJob.UID)
 				return executeError(failure)
 			}
 
@@ -641,7 +649,7 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 				setupPhases.observePod(ctx, &cachedPods[i])
 				logStreams.observePod(&cachedPods[i])
 			}
-			if failure := b.detectPodFailureAt(ctx, cachedPods, job, kubernetesFailureSourceSafetyPoll); failure != nil {
+			if failure := b.detectObservedPodFailure(ctx, cachedPods, job, kubernetesFailureSourceSafetyPoll, pods); failure != nil {
 				return executeError(failure)
 			}
 		}

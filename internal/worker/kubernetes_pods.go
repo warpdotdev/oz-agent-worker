@@ -114,6 +114,15 @@ func (p *kubernetesPodObservation) lastObservedPod(uid k8stypes.UID) podObservat
 	return p.lastSeen[uid]
 }
 
+func (p *kubernetesPodObservation) seedFromCache(uid k8stypes.UID) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	objects, _ := p.GetIndexer().ByIndex(kubernetesJobUIDIndex, string(uid))
+	for _, obj := range objects {
+		p.rememberPod(uid, obj.(*corev1.Pod), false, true)
+	}
+}
+
 func (p *kubernetesPodObservation) notify(obj interface{}) {
 	p.observe(obj, false)
 }
@@ -137,20 +146,26 @@ func (p *kubernetesPodObservation) observe(obj interface{}, watchDeletion bool) 
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if len(p.subscribers[owner.UID]) > 0 && pod.UID != "" {
-		previous := p.lastSeen[owner.UID]
-		if previous.pod == nil || previous.pod.UID == pod.UID {
-			p.lastSeen[owner.UID] = podObservation{pod: pod, watchDeletion: watchDeletion, multiple: previous.multiple}
-		} else {
-			previous.multiple = true
-			p.lastSeen[owner.UID] = previous
-		}
-	}
+	p.rememberPod(owner.UID, pod, watchDeletion, false)
 	for updates := range p.subscribers[owner.UID] {
 		select {
 		case updates <- struct{}{}:
 		default:
 		}
+	}
+}
+
+func (p *kubernetesPodObservation) rememberPod(uid k8stypes.UID, pod *corev1.Pod, watchDeletion, seed bool) {
+	if len(p.subscribers[uid]) == 0 || pod.UID == "" {
+		return
+	}
+	previous := p.lastSeen[uid]
+	switch {
+	case previous.pod != nil && previous.pod.UID != pod.UID:
+		previous.multiple = true
+		p.lastSeen[uid] = previous
+	case !seed || previous.pod == nil:
+		p.lastSeen[uid] = podObservation{pod: pod, watchDeletion: watchDeletion, multiple: previous.multiple}
 	}
 }
 

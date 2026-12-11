@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/warpdotdev/oz-agent-worker/internal/metrics"
 	batchv1 "k8s.io/api/batch/v1"
@@ -12,7 +13,19 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 )
 
-const kubernetesPreemptedReason = "Preempted"
+const (
+	kubernetesPreemptedReason       = "Preempted"
+	gkeOptimizeUtilizationScheduler = "gke.io/optimize-utilization-scheduler"
+)
+
+func (b *KubernetesBackend) detectObservedPodFailure(ctx context.Context, pods []corev1.Pod, job *batchv1.Job, source kubernetesFailureObservationSource, observation *kubernetesPodObservation) error {
+	if len(pods) == 1 && pods[0].Status.Phase == corev1.PodFailed && !observation.lastObservedPod(job.UID).multiple {
+		if failure := b.podPreemptionFailure(ctx, job, &pods[0], source, true, false, false); failure != nil {
+			return failure
+		}
+	}
+	return b.detectPodFailureAt(ctx, pods, job, source)
+}
 
 func (b *KubernetesBackend) jobPreemptionFailure(ctx context.Context, job *batchv1.Job, source kubernetesFailureObservationSource, observation *kubernetesPodObservation) error {
 	if observation == nil || job.UID == "" || job.Status.Failed != 1 || !slices.ContainsFunc(job.Status.Conditions, func(c batchv1.JobCondition) bool {
@@ -42,50 +55,104 @@ func (b *KubernetesBackend) jobPreemptionFailure(ctx context.Context, job *batch
 		pod = candidate
 		present = true
 	}
-	if pod == nil {
+	return b.podPreemptionFailure(ctx, job, pod, source, present, lastSeen.watchDeletion, jobWasSingleFailedAttempt(job))
+}
+
+func (b *KubernetesBackend) podPreemptionFailure(ctx context.Context, job *batchv1.Job, pod *corev1.Pod, source kubernetesFailureObservationSource, present, watchDeletion, allowRetry bool) error {
+	if pod == nil || pod.UID == "" || job.UID == "" || pod.Namespace != job.Namespace || pod.Status.Phase == corev1.PodSucceeded {
 		return nil
+	}
+	owner := metav1.GetControllerOf(pod)
+	if owner == nil || owner.Kind != "Job" || owner.UID != job.UID || owner.Name != job.Name {
+		return nil
+	}
+	if pod.Status.Reason != "" && pod.Status.Reason != kubernetesPreemptedReason {
+		return nil
+	}
+
+	disrupted := false
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.DisruptionTarget && condition.Status == corev1.ConditionTrue {
+			if condition.Reason != corev1.PodReasonPreemptionByScheduler {
+				return nil
+			}
+			disrupted = true
+		}
+	}
+	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
+		for _, status := range statuses {
+			if ended := status.State.Terminated; ended != nil && (ended.Reason == "OOMKilled" ||
+				(ended.ExitCode != 0 && ended.ExitCode != 137 && ended.ExitCode != 143)) {
+				return nil
+			}
+		}
+	}
+
+	events := b.collectKubernetesFailureEvents(ctx, job, pod)
+	matchedEvent := slices.ContainsFunc(events, func(event corev1.Event) bool { return schedulerPreemptedVictim(event, pod) })
+	if !disrupted && !matchedEvent {
+		return nil
+	}
+
+	// The scheduler can also preempt a victim in memory without deleting it.
+	// A victim Event alone cannot explain failure while the Pod still exists.
+	deleting := pod.DeletionTimestamp != nil
+	failedByDisruption := disrupted && pod.Status.Phase == corev1.PodFailed
+	if !deleting && !failedByDisruption {
+		if present || !podAbsentAtRevision(ctx, b, pod, "") {
+			return nil
+		}
+	}
+
+	reason := metrics.TaskFailureReasonPodPreempted
+	if ctx.Err() == nil && allowRetry && podWasNeverBound(pod) {
+		switch {
+		case deleting && (!present || pod.Status.Phase == corev1.PodFailed):
+			reason = metrics.TaskFailureReasonPreStartPreempted
+		case !present && watchDeletion && pod.ResourceVersion != "" && pod.ResourceVersion != "0" &&
+			podAbsentAtRevision(ctx, b, pod, pod.ResourceVersion):
+			reason = metrics.TaskFailureReasonPreStartPreempted
+		}
+	}
+	failure := newBackendFailure(metrics.TaskFailurePhaseBackend, reason, errors.New("task pod was preempted by the Kubernetes scheduler"))
+	disposition := jobTerminationRequired
+	if jobFailed(job) {
+		disposition = jobExecutionStopped
+	}
+	return withJobDisposition(withFailureDetails(failure, buildKubernetesFailureDetails(source, job, pod, nil, events)), disposition)
+}
+
+func schedulerPreemptedVictim(event corev1.Event, pod *corev1.Pod) bool {
+	ref := event.InvolvedObject
+	if event.Type != corev1.EventTypeNormal || event.Reason != kubernetesPreemptedReason ||
+		ref.Kind != "Pod" || ref.UID != pod.UID || ref.Name != pod.Name || ref.Namespace != pod.Namespace ||
+		(event.Action != "" && event.Action != "Preempting") ||
+		strings.HasSuffix(event.Message, " (in kube-scheduler memory).") {
+		return false
 	}
 	scheduler := pod.Spec.SchedulerName
 	if scheduler == "" {
 		scheduler = corev1.DefaultSchedulerName
 	}
-	events := b.collectKubernetesFailureEvents(ctx, job, pod)
-	if !slices.ContainsFunc(events, func(e corev1.Event) bool {
-		return e.Type == corev1.EventTypeNormal && e.Reason == kubernetesPreemptedReason &&
-			e.InvolvedObject.Kind == "Pod" && e.InvolvedObject.UID == pod.UID &&
-			e.InvolvedObject.Name == pod.Name && e.InvolvedObject.Namespace == pod.Namespace &&
-			(e.ReportingController == scheduler || e.Source.Component == scheduler)
-	}) {
-		return nil
+	reporter := event.ReportingController
+	if reporter == "" {
+		reporter = event.Source.Component
 	}
-
-	reason := metrics.TaskFailureReasonPodPreempted
-	if ctx.Err() == nil && jobWasSingleFailedAttempt(job) && podWasNeverBound(pod) {
-		switch {
-		case pod.DeletionTimestamp != nil && (!present || pod.Status.Phase == corev1.PodFailed):
-			reason = metrics.TaskFailureReasonPreStartPreempted
-		case !present && lastSeen.watchDeletion && b.podAbsentAtDeletion(ctx, pod):
-			reason = metrics.TaskFailureReasonPreStartPreempted
-		}
-	}
-	failure := newBackendFailure(metrics.TaskFailurePhaseBackend, reason, errors.New("task pod was preempted by the Kubernetes scheduler"))
-	return withJobDisposition(withFailureDetails(failure, buildKubernetesFailureDetails(source, job, pod, nil, events)), jobExecutionStopped)
+	return reporter == scheduler || (scheduler == gkeOptimizeUtilizationScheduler && reporter == corev1.DefaultSchedulerName)
 }
 
-func (b *KubernetesBackend) podAbsentAtDeletion(ctx context.Context, pod *corev1.Pod) bool {
-	if pod.ResourceVersion == "" || pod.ResourceVersion == "0" {
-		return false
-	}
+func podAbsentAtRevision(ctx context.Context, b *KubernetesBackend, pod *corev1.Pod, revision string) bool {
 	ctx, cancel := context.WithTimeout(ctx, kubernetesAPIRequestTimeout)
 	defer cancel()
-	// A filtered watch can report a label change as a deletion. Read at the
-	// event revision by name so a later deletion cannot hide an intervening bind.
-	pods, err := b.clientset.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{
-		FieldSelector:        fields.OneTermEqualSelector("metadata.name", pod.Name).String(),
-		ResourceVersion:      pod.ResourceVersion,
-		ResourceVersionMatch: metav1.ResourceVersionMatchExact,
-	})
-	return err == nil && pods.ResourceVersion == pod.ResourceVersion && len(pods.Items) == 0 && pods.Continue == ""
+	opts := metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("metadata.name", pod.Name).String()}
+	if revision != "" {
+		// A filtered watch can report a label change as a deletion. A later
+		// deletion cannot prove the Pod was absent at the event revision.
+		opts.ResourceVersion = revision
+		opts.ResourceVersionMatch = metav1.ResourceVersionMatchExact
+	}
+	pods, err := b.clientset.CoreV1().Pods(pod.Namespace).List(ctx, opts)
+	return err == nil && (revision == "" || pods.ResourceVersion == revision) && len(pods.Items) == 0 && pods.Continue == ""
 }
 
 func jobWasSingleFailedAttempt(job *batchv1.Job) bool {
