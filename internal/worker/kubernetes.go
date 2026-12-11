@@ -487,6 +487,9 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 		failure := newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonJobWatch, fmt.Errorf("failed to sync Kubernetes Job cache before creating Job %s", jobName))
 		return executeError(withFailureDetails(failure, buildKubernetesFailureDetails(kubernetesFailureSourceJobWatch, job, nil, nil, nil)))
 	}
+
+	pods, releasePods := b.acquirePodObservation(ctx)
+	defer releasePods()
 	doneJobCreate := params.SetupEvents.startPhase(ctx, SetupEventJobCreate)
 	createdJob, err := b.clientset.BatchV1().Jobs(b.config.Namespace).Create(ctx, job, metav1.CreateOptions{})
 	if err != nil {
@@ -496,12 +499,12 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 	}
 	job = createdJob
 	doneJobCreate(false)
+	podUpdates, unsubscribe := pods.subscribe(createdJob.UID)
+	defer unsubscribe()
 
 	// Derive the remaining setup phases (scheduling, sidecar prep, setup
 	// command, task container start) from cached pod status snapshots.
 	setupPhases := newKubernetesSetupPhaseTracker(params.SetupEvents)
-	pods, releasePods := b.acquirePodObservation(ctx)
-	defer releasePods()
 
 	defer func() {
 		if ctx.Err() != nil {
@@ -576,9 +579,6 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 		failure := newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonPodWatch, fmt.Errorf("failed to sync Pod cache for Job %s", jobName))
 		return executeError(withFailureDetails(failure, b.kubernetesFailureDetails(ctx, kubernetesFailureSourcePodWatch, job, nil, nil)))
 	}
-	podUpdates, unsubscribe := pods.subscribe(createdJob.UID)
-	defer unsubscribe()
-
 	safetyTicker := time.NewTicker(watchSafetyInterval)
 	defer safetyTicker.Stop()
 
@@ -603,7 +603,7 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 				continue
 			}
 			job = jobState
-			if result := b.handleJobStateAt(ctx, jobState, params.TaskID, podSelector, kubernetesFailureSourceJobWatch); result != nil {
+			if result := b.handleJobStateAt(ctx, jobState, params.TaskID, podSelector, kubernetesFailureSourceJobWatch, pods); result != nil {
 				return result.outcome()
 			}
 			if deleted != nil {
@@ -631,7 +631,7 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 			}
 			if jobState != nil {
 				job = jobState
-				if result := b.handleJobStateAt(ctx, jobState, params.TaskID, podSelector, kubernetesFailureSourceSafetyPoll); result != nil {
+				if result := b.handleJobStateAt(ctx, jobState, params.TaskID, podSelector, kubernetesFailureSourceSafetyPoll, pods); result != nil {
 					return result.outcome()
 				}
 			}
@@ -725,10 +725,10 @@ func (r *jobResult) outcome() ExecuteResult {
 // handleJobState checks whether a Job has reached a terminal state and, if so,
 // returns a *jobResult. A nil return means the Job is still in progress.
 func (b *KubernetesBackend) handleJobState(ctx context.Context, jobState *batchv1.Job, taskID, executionID string) *jobResult {
-	return b.handleJobStateAt(ctx, jobState, taskID, kubernetesExecutionPodSelector(executionID), "")
+	return b.handleJobStateAt(ctx, jobState, taskID, kubernetesExecutionPodSelector(executionID), "", nil)
 }
 
-func (b *KubernetesBackend) handleJobStateAt(ctx context.Context, jobState *batchv1.Job, taskID, podSelector string, source kubernetesFailureObservationSource) *jobResult {
+func (b *KubernetesBackend) handleJobStateAt(ctx context.Context, jobState *batchv1.Job, taskID, podSelector string, source kubernetesFailureObservationSource, observation *kubernetesPodObservation) *jobResult {
 	jobName := jobState.Name
 	if jobComplete(jobState) {
 		if zerolog.GlobalLevel() <= zerolog.DebugLevel {
@@ -742,6 +742,9 @@ func (b *KubernetesBackend) handleJobStateAt(ctx context.Context, jobState *batc
 		return &jobResult{err: nil}
 	}
 	if jobFailed(jobState) {
+		if failure := b.jobPreemptionFailure(ctx, jobState, source, observation); failure != nil {
+			return &jobResult{err: failure}
+		}
 		pods, _ := b.listPods(ctx, podSelector)
 		logs := b.collectPodLogs(ctx, pods)
 		if logs != "" {

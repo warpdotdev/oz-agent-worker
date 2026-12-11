@@ -21,6 +21,13 @@ type kubernetesPodObservation struct {
 	users       int
 	mu          sync.Mutex
 	subscribers map[k8stypes.UID]map[chan struct{}]struct{}
+	lastSeen    map[k8stypes.UID]podObservation
+}
+
+type podObservation struct {
+	pod           *corev1.Pod
+	watchDeletion bool
+	multiple      bool
 }
 
 // acquirePodObservation shares one watch while either execution or standby exit
@@ -35,6 +42,7 @@ func (b *KubernetesBackend) acquirePodObservation(ctx context.Context) (*kuberne
 			stop:                stop,
 			done:                make(chan struct{}),
 			subscribers:         make(map[k8stypes.UID]map[chan struct{}]struct{}),
+			lastSeen:            make(map[k8stypes.UID]podObservation),
 		}
 		_, _ = pods.AddEventHandler(cache.ResourceEventHandlerFuncs{
 			AddFunc: pods.notify,
@@ -42,7 +50,7 @@ func (b *KubernetesBackend) acquirePodObservation(ctx context.Context) (*kuberne
 				pods.notify(old)
 				pods.notify(current)
 			},
-			DeleteFunc: pods.notify,
+			DeleteFunc: pods.recordDeletion,
 		})
 		b.podObservation = pods
 		go func() {
@@ -95,14 +103,30 @@ func (p *kubernetesPodObservation) subscribe(uid k8stypes.UID) (<-chan struct{},
 		delete(p.subscribers[uid], updates)
 		if len(p.subscribers[uid]) == 0 {
 			delete(p.subscribers, uid)
+			delete(p.lastSeen, uid)
 		}
 	}
 }
 
+func (p *kubernetesPodObservation) lastObservedPod(uid k8stypes.UID) podObservation {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastSeen[uid]
+}
+
 func (p *kubernetesPodObservation) notify(obj interface{}) {
+	p.observe(obj, false)
+}
+
+func (p *kubernetesPodObservation) recordDeletion(obj interface{}) {
 	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-		obj = tombstone.Obj
+		p.observe(tombstone.Obj, false)
+		return
 	}
+	p.observe(obj, true)
+}
+
+func (p *kubernetesPodObservation) observe(obj interface{}, watchDeletion bool) {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
 		return
@@ -113,6 +137,15 @@ func (p *kubernetesPodObservation) notify(obj interface{}) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if len(p.subscribers[owner.UID]) > 0 && pod.UID != "" {
+		previous := p.lastSeen[owner.UID]
+		if previous.pod == nil || previous.pod.UID == pod.UID {
+			p.lastSeen[owner.UID] = podObservation{pod: pod, watchDeletion: watchDeletion, multiple: previous.multiple}
+		} else {
+			previous.multiple = true
+			p.lastSeen[owner.UID] = previous
+		}
+	}
 	for updates := range p.subscribers[owner.UID] {
 		select {
 		case updates <- struct{}{}:

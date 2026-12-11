@@ -60,7 +60,7 @@ func TestKubernetesPodNotificationsStayWithinControllingUID(t *testing.T) {
 		t.Fatal("notification was broadcast to another UID")
 	default:
 	}
-	pods.notify(cache.DeletedFinalStateUnknown{Obj: pod})
+	pods.recordDeletion(cache.DeletedFinalStateUnknown{Obj: pod})
 	select {
 	case <-first:
 	default:
