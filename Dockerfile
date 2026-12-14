@@ -22,10 +22,9 @@ FROM alpine:3.22
 # Install ca-certificates for HTTPS connections and create a non-root runtime user.
 # alpine:3.22 image layers lag the v3.22 package repos, and apk add does not
 # upgrade packages already in the minirootfs. apk upgrade refreshes the base
-# (busybox, openssl libs, zlib). Keep openssl/zlib floors so those packages
-# stay current even if a future base already includes them.
+# from those repos (busybox, openssl libs, zlib).
 RUN apk upgrade --no-cache \
-    && apk --no-cache add ca-certificates "openssl>=3.5.10-r0" "zlib>=1.4-r0" \
+    && apk --no-cache add ca-certificates openssl zlib \
     && addgroup -S oz \
     && adduser -S -D -u 10001 -G oz oz
 
