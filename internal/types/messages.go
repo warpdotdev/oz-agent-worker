@@ -311,6 +311,7 @@ type RepositoryHeadOverride struct {
 	// keeping this repository's own name/path for the checkout (substitution).
 	CloneFrom      *RepositoryIdentity `json:"clone_from,omitempty"`
 	PreserveOrigin bool                `json:"preserve_origin,omitempty"`
+	ExpectedSHA    string              `json:"expected_sha,omitempty"`
 }
 
 // AccessLevel is the serialized access-level string used inside SessionSharingConfig.

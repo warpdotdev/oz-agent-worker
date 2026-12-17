@@ -2,6 +2,7 @@ package common
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -434,39 +435,45 @@ func TestRepositoryHeadOverrideArgsForTask(t *testing.T) {
 		if !reflect.DeepEqual(got, expected) {
 			t.Fatalf("args mismatch\n got: %#v\nwant: %#v", got, expected)
 		}
+		if strings.Contains(got[1], `"expected_sha"`) {
+			t.Fatalf("expected empty SHA to be omitted: %s", got[1])
+		}
 	})
 
-	t.Run("override with clone_from marshals the substitution fields", func(t *testing.T) {
-		override := types.RepositoryHeadOverride{
-			CodeForge: "GITHUB",
-			RepoOwner: "warpdotdev",
-			RepoName:  "warp",
-			Head: types.RepositoryHeadRef{
-				Type:  types.RepositoryHeadTypeCommitSHA,
-				Value: "0123456789abcdef0123456789abcdef01234567",
-			},
-			CloneFrom: &types.RepositoryIdentity{
-				CodeForge: "GITHUB",
-				Owner:     "warpdotdev",
-				Repo:      "warp-for-benchmarks",
-			},
-			PreserveOrigin: true,
-		}
-		task := &types.Task{
-			AgentConfigSnapshot: &types.AmbientAgentConfig{
-				RepositoryHeadOverrides: []types.RepositoryHeadOverride{override},
-			},
-		}
-		got := repositoryHeadOverrideArgsForTask(task)
-		jsonArg := marshal(t, override)
-		if !strings.Contains(jsonArg, `"clone_from":{"code_forge":"GITHUB","owner":"warpdotdev","repo":"warp-for-benchmarks"}`) {
-			t.Fatalf("fixture JSON missing expected clone_from shape: %s", jsonArg)
-		}
-		expected := []string{"--repository-head-override-json", jsonArg, "--remove-repository-origins"}
-		if !reflect.DeepEqual(got, expected) {
-			t.Fatalf("args mismatch\n got: %#v\nwant: %#v", got, expected)
-		}
-	})
+	for _, forge := range []string{"GITHUB", "GITLAB", "AZURE_DEVOPS"} {
+		t.Run("forwards a pinned branch and clone settings from an assignment/"+forge, func(t *testing.T) {
+			const sha = "0123456789abcdef0123456789abcdef01234567"
+			overrideJSON := fmt.Sprintf(`{
+				"code_forge": %q,
+				"repo_owner": "source",
+				"repo_name": "example",
+				"head": {"type": "BRANCH", "value": "benchmark/base"},
+				"clone_from": {"code_forge": %q, "owner": "benchmarks", "repo": "example"},
+				"preserve_origin": true,
+				"expected_sha": %q
+			}`, forge, forge, sha)
+			payload := `{"task_id":"task-1","task":{"id":"task-1","agent_config_snapshot":{"repository_head_overrides":[` + overrideJSON + `]}}}`
+			var assignment types.TaskAssignmentMessage
+			if err := json.Unmarshal([]byte(payload), &assignment); err != nil {
+				t.Fatalf("decode task assignment: %v", err)
+			}
+
+			args := repositoryHeadOverrideArgsForTask(assignment.Task)
+			if len(args) != 3 || args[0] != "--repository-head-override-json" || args[2] != "--remove-repository-origins" {
+				t.Fatalf("unexpected checkout arguments: %q", args)
+			}
+			var got, want map[string]any
+			if err := json.Unmarshal([]byte(args[1]), &got); err != nil {
+				t.Fatalf("decode CLI override: %v", err)
+			}
+			if err := json.Unmarshal([]byte(overrideJSON), &want); err != nil {
+				t.Fatalf("decode expected override: %v", err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("CLI override differs from task assignment\n got: %v\nwant: %v", got, want)
+			}
+		})
+	}
 
 	t.Run("multiple overrides emit one flag each and a single trailing remove-origins flag", func(t *testing.T) {
 		first := types.RepositoryHeadOverride{
