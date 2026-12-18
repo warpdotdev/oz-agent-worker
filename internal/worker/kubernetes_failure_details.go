@@ -225,7 +225,8 @@ func projectKubernetesContainer(container *types.KubernetesContainerFailureDetai
 func projectKubernetesEvents(events []corev1.Event) ([]types.KubernetesEventDetails, bool) {
 	filtered := make([]corev1.Event, 0, len(events))
 	for _, event := range events {
-		if event.Type == corev1.EventTypeWarning || event.Reason == "Killing" {
+		if event.Type == corev1.EventTypeWarning || event.Reason == "Killing" ||
+			(event.Type == corev1.EventTypeNormal && event.Reason == kubernetesPreemptedReason) {
 			filtered = append(filtered, event)
 		}
 	}

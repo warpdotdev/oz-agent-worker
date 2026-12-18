@@ -275,12 +275,6 @@ func TestExecuteTaskStopsActiveJobOnFailure(t *testing.T) {
 					job.UID = "original"
 					job.ResourceVersion = "1"
 					created = job.DeepCopy()
-					return false, nil, nil
-				})
-				client.PrependWatchReactor("jobs", func(k8stesting.Action) (bool, watch.Interface, error) {
-					return true, jobWatch, nil
-				})
-				client.PrependWatchReactor("pods", func(k8stesting.Action) (bool, watch.Interface, error) {
 					pod := &corev1.Pod{
 						ObjectMeta: metav1.ObjectMeta{Name: "task-pod", Namespace: "agents", CreationTimestamp: metav1.NewTime(time.Now().Add(-11 * time.Minute))},
 						Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{
@@ -295,6 +289,12 @@ func TestExecuteTaskStopsActiveJobOnFailure(t *testing.T) {
 						}}
 					}
 					podWatch.Add(pod)
+					return false, nil, nil
+				})
+				client.PrependWatchReactor("jobs", func(k8stesting.Action) (bool, watch.Interface, error) {
+					return true, jobWatch, nil
+				})
+				client.PrependWatchReactor("pods", func(k8stesting.Action) (bool, watch.Interface, error) {
 					return true, podWatch, nil
 				})
 				if failure == "patch forbidden" {
