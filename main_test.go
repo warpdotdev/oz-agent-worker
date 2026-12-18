@@ -642,7 +642,7 @@ func TestMergeConfigLegacySidecarMappings(t *testing.T) {
 			t.Cleanup(resetCLIForTest)
 			content := fmt.Sprintf("worker_id: test-worker\nbackend:\n  %s:\n    sidecar_image: mirror.example/agent:approved\n", backend)
 			if backend == "kubernetes" {
-				content += "    coding_cli_sidecars:\n      claude: mirror.example/claude\n      codex: \"\"\n"
+				content += "    coding_cli_sidecars:\n      claude: mirror.example/claude\n      antigravity: mirror.example/antigravity:approved\n      codex: \"\"\n"
 			}
 			path := filepath.Join(t.TempDir(), "config.yaml")
 			if err := os.WriteFile(path, []byte(content), 0600); err != nil {
@@ -665,6 +665,10 @@ func TestMergeConfigLegacySidecarMappings(t *testing.T) {
 					if got := wc.SidecarImageMappings.Remap(source); got != "mirror.example/claude:v2" {
 						t.Fatalf("%s mapping = %q", transport, got)
 					}
+				}
+				agySource := "docker.io/warpdotdev/warp-antigravity-acp-sidecar@sha256:" + strings.Repeat("c", 64)
+				if got := wc.SidecarImageMappings.Remap(agySource); got != "mirror.example/antigravity:approved" {
+					t.Fatalf("antigravity acp mapping = %q", got)
 				}
 				source := "warpdotdev/warp-codex-cli-sidecar:v3"
 				if got := wc.SidecarImageMappings.Remap(source); got != source {
@@ -712,6 +716,8 @@ func TestMergeConfigMapsUnmappedACPSidecarToCLIDestination(t *testing.T) {
 		{"pinned CLI destination is kept", "docker.io/warpdotdev/warp-codex-cli-sidecar: mirror.example/codex:approved", "warpdotdev/warp-codex-acp-sidecar:v2@" + digest, "mirror.example/codex:approved"},
 		{"mapped ACP repository wins", "warpdotdev/warp-claude-cli-sidecar: mirror.example/claude-cli\n      warpdotdev/warp-claude-acp-sidecar: mirror.example/claude-acp", "warpdotdev/warp-claude-acp-sidecar@" + digest, "mirror.example/claude-acp@" + digest},
 		{"other harness unchanged", "warpdotdev/warp-claude-cli-sidecar: mirror.example/claude-cli", "warpdotdev/warp-codex-acp-sidecar@" + digest, "warpdotdev/warp-codex-acp-sidecar@" + digest},
+		{"antigravity acp-only mapping preserves digest", "warpdotdev/warp-antigravity-acp-sidecar: mirror.example/antigravity-acp", "docker.io/warpdotdev/warp-antigravity-acp-sidecar@" + digest, "mirror.example/antigravity-acp@" + digest},
+		{"antigravity unchanged by other harness cli mapping", "warpdotdev/warp-claude-cli-sidecar: mirror.example/claude-cli", "docker.io/warpdotdev/warp-antigravity-acp-sidecar@" + digest, "docker.io/warpdotdev/warp-antigravity-acp-sidecar@" + digest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resetCLIForTest()
