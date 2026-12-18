@@ -823,10 +823,7 @@ func (w *Worker) prepareTaskParams(assignment *types.TaskAssignmentMessage) *Tas
 		"agent",
 		"run",
 	}
-	// Only share with the team when the task is team-owned. User-owned tasks
-	// (created with "Team visible" unchecked) use user-scoped API keys that
-	// cannot set up team-level session sharing.
-	if task.Owner.IsTeamOwned() {
+	if task.Visibility.AllowsSharing() && task.Owner.IsTeamOwned() {
 		baseArgs = append(baseArgs, "--share", "team:edit")
 	}
 	baseArgs = append(baseArgs,

@@ -93,7 +93,7 @@ func AugmentArgsForTask(task *types.Task, args []string, opts TaskAugmentOptions
 		// write succeeds. FULL is rejected at the public API layer, so we only
 		// expect VIEWER or EDITOR here and silently skip unsupported values
 		// as a defensive fallback.
-		if task.AgentConfigSnapshot.SessionSharing != nil &&
+		if task.Visibility.AllowsSharing() && task.AgentConfigSnapshot.SessionSharing != nil &&
 			task.AgentConfigSnapshot.SessionSharing.PublicAccess != nil {
 			if level := shareAccessLevelForEmission(*task.AgentConfigSnapshot.SessionSharing.PublicAccess); level != "" {
 				args = append(args, "--share", fmt.Sprintf("public:%s", level))

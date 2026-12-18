@@ -262,6 +262,28 @@ func TestFailureExitCode(t *testing.T) {
 	})
 }
 
+func TestPrepareTaskParamsPrivateAssignmentOmitsSharing(t *testing.T) {
+	w := &Worker{ctx: context.Background()}
+	var assignment types.TaskAssignmentMessage
+	err := json.Unmarshal([]byte(`{
+		"task_id": "task-private",
+		"task": {
+			"id": "task-private",
+			"visibility": "PRIVATE",
+			"owner": {"Type": "TEAM", "Id": 42},
+			"agent_config_snapshot": {"session_sharing": {"public_access": "VIEWER"}}
+		}
+	}`), &assignment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range w.prepareTaskParams(&assignment).BaseArgs {
+		if arg == "--share" {
+			t.Fatal("private assignment must not emit --share")
+		}
+	}
+}
+
 func TestAgentExitCode(t *testing.T) {
 	t.Run("signal termination normalizes to 128+signal", func(t *testing.T) {
 		cmd := exec.Command("sleep", "30")
