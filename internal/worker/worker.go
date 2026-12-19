@@ -830,7 +830,13 @@ func (w *Worker) prepareWorkflowTaskParams(assignment *types.TaskAssignmentMessa
 
 	envVars := append([]string{fmt.Sprintf("TASK_ID=%s", taskID)}, w.commonEnvVars()...)
 	for key, value := range assignment.EnvVars {
+		if key == "WARP_SERVER_URL" && w.config.ServerRootURL != "" {
+			continue
+		}
 		envVars = append(envVars, fmt.Sprintf("%s=%s", key, value))
+	}
+	if w.config.ServerRootURL != "" {
+		envVars = append(envVars, fmt.Sprintf("WARP_SERVER_URL=%s", w.config.ServerRootURL))
 	}
 
 	setupEvents := newSetupEventReporter(w.config.ServerRootURL, assignment)

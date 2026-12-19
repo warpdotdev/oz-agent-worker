@@ -114,7 +114,7 @@ func TestPrepareTaskParamsRuntime(t *testing.T) {
 		gotEnv := envMap(params.EnvVars)
 		for k, want := range map[string]string{
 			"TASK_ID":              "wf-run-1",
-			"WARP_SERVER_URL":      "http://localhost:8080",
+			"WARP_SERVER_URL":      "https://app.warp.dev",
 			"WARP_WORKFLOW_RUN_ID": "wf-run-1",
 			"WARP_EXECUTION_ID":    "exec-99",
 			"WARP_WORKLOAD_TOKEN":  "secret-token",
