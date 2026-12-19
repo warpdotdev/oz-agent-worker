@@ -369,7 +369,7 @@ func TestDockerBackendWorkflowRuntime(t *testing.T) {
 		if !slices.Contains(hostCfg.ExtraHosts, "host.docker.internal:host-gateway") {
 			t.Errorf("ExtraHosts = %v, want host.docker.internal:host-gateway", hostCfg.ExtraHosts)
 		}
-		if hostCfg.Resources.NanoCPUs != 2_000_000_000 || hostCfg.Resources.Memory != int64(4)<<30 {
+		if hostCfg.NanoCPUs != 2_000_000_000 || hostCfg.Memory != int64(4)<<30 {
 			t.Errorf("Resources = %+v, want 2 vcpus and 4GiB memory", hostCfg.Resources)
 		}
 		gotEnv := envMap(cfg.Env)
