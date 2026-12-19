@@ -26,10 +26,11 @@ import (
 func TestSidecarImageMappingsBackends(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("b", 64)
 	remapper, err := common.NewImageRemapper(map[string]string{
-		"warpdotdev/warp-agent":              "mirror.example/agent",
-		"warpdotdev/warp-claude-cli-sidecar": "mirror.example/claude:approved",
-		"warpdotdev/warp-xvfb-sidecar":       "mirror.example/computer-use@" + digest,
-		"ubuntu":                             "mirror.example/not-a-sidecar",
+		"warpdotdev/warp-agent":                   "mirror.example/agent",
+		"warpdotdev/warp-claude-cli-sidecar":      "mirror.example/claude:approved",
+		"warpdotdev/warp-antigravity-acp-sidecar": "mirror.example/antigravity-acp",
+		"warpdotdev/warp-xvfb-sidecar":            "mirror.example/computer-use@" + digest,
+		"ubuntu":                                  "mirror.example/not-a-sidecar",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -43,6 +44,7 @@ func TestSidecarImageMappingsBackends(t *testing.T) {
 				SidecarImage: "docker.io/warpdotdev/warp-agent:v123",
 				AdditionalSidecars: []types.SidecarMount{
 					{Image: "warpdotdev/warp-claude-cli-sidecar:v2", MountPath: "/mnt/claude-cli-sidecar"},
+					{Image: "docker.io/warpdotdev/warp-antigravity-acp-sidecar@" + digest, MountPath: "/mnt/antigravity-cli-sidecar"},
 					{Image: "warpdotdev/warp-xvfb-sidecar:v3", MountPath: "/mnt/xvfb-sidecar"},
 					{Image: "other.example/extra:v1", MountPath: "/mnt/extra"},
 				},
@@ -52,7 +54,8 @@ func TestSidecarImageMappingsBackends(t *testing.T) {
 			params := w.prepareTaskParams(assignment)
 			want := append([]types.SidecarMount{{Image: "mirror.example/agent:v123", MountPath: "/agent"}}, original...)
 			want[1].Image = "mirror.example/claude:approved"
-			want[2].Image = "mirror.example/computer-use@" + digest
+			want[2].Image = "mirror.example/antigravity-acp@" + digest
+			want[3].Image = "mirror.example/computer-use@" + digest
 			if !reflect.DeepEqual(params.Sidecars, want) || !reflect.DeepEqual(assignment.AdditionalSidecars, original) {
 				t.Fatalf("sidecars = %+v; assignment = %+v; want %+v without mutating assignment", params.Sidecars, assignment.AdditionalSidecars, want)
 			}
