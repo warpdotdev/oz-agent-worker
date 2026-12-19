@@ -668,3 +668,59 @@ func TestMergeConfigMaxPrewarmedSandboxes(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeConfigWorkflowRunnerFields(t *testing.T) {
+	t.Run("direct workflow runner fields", func(t *testing.T) {
+		resetCLIForTest()
+		t.Cleanup(resetCLIForTest)
+
+		fileConfig := &config.FileConfig{
+			WorkerID: "direct-wf",
+			Backend: config.BackendConfig{
+				Direct: &config.DirectConfig{
+					WorkflowRunnerCmd:  "/usr/local/bin/node",
+					WorkflowRunnerArgs: []string{"runner.js", "--flag"},
+				},
+			},
+		}
+
+		wc, err := mergeConfig(fileConfig)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if wc.Direct == nil {
+			t.Fatal("expected Direct backend config")
+		}
+		if wc.Direct.WorkflowRunnerCmd != "/usr/local/bin/node" {
+			t.Errorf("WorkflowRunnerCmd = %q, want %q", wc.Direct.WorkflowRunnerCmd, "/usr/local/bin/node")
+		}
+		if len(wc.Direct.WorkflowRunnerArgs) != 2 || wc.Direct.WorkflowRunnerArgs[0] != "runner.js" || wc.Direct.WorkflowRunnerArgs[1] != "--flag" {
+			t.Errorf("WorkflowRunnerArgs = %v, want [runner.js --flag]", wc.Direct.WorkflowRunnerArgs)
+		}
+	})
+
+	t.Run("docker workflow runner image", func(t *testing.T) {
+		resetCLIForTest()
+		t.Cleanup(resetCLIForTest)
+
+		fileConfig := &config.FileConfig{
+			WorkerID: "docker-wf",
+			Backend: config.BackendConfig{
+				Docker: &config.DockerConfig{
+					WorkflowRunnerImage: "registry.example/workflow-runner:latest",
+				},
+			},
+		}
+
+		wc, err := mergeConfig(fileConfig)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if wc.Docker == nil {
+			t.Fatal("expected Docker backend config")
+		}
+		if wc.Docker.WorkflowRunnerImage != "registry.example/workflow-runner:latest" {
+			t.Errorf("WorkflowRunnerImage = %q, want %q", wc.Docker.WorkflowRunnerImage, "registry.example/workflow-runner:latest")
+		}
+	})
+}

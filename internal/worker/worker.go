@@ -806,7 +806,48 @@ func (w *Worker) rejectTaskAssignment(ctx context.Context, taskID, reason, metri
 
 // prepareTaskParams converts a TaskAssignmentMessage into backend-agnostic TaskParams,
 // resolving common environment variables, default images, and base CLI arguments.
-func (w *Worker) prepareTaskParams(assignment *types.TaskAssignmentMessage) *TaskParams {
+func (w *Worker) prepareTaskParams(assignment *types.TaskAssignmentMessage) (*TaskParams, error) {
+	switch assignment.Runtime {
+	case "", types.TaskRuntimeAgent:
+		return w.prepareAgentTaskParams(assignment), nil
+	case types.TaskRuntimeWorkflow:
+		return w.prepareWorkflowTaskParams(assignment), nil
+	default:
+		return nil, newBackendFailure(
+			metrics.TaskFailurePhaseAssignment,
+			metrics.TaskFailureReasonUnknown,
+			fmt.Errorf("unsupported task runtime: %q", assignment.Runtime),
+		)
+	}
+}
+
+func (w *Worker) prepareWorkflowTaskParams(assignment *types.TaskAssignmentMessage) *TaskParams {
+	task := assignment.Task
+	taskID := assignment.TaskID
+	if taskID == "" && task != nil {
+		taskID = task.ID
+	}
+
+	envVars := append([]string{fmt.Sprintf("TASK_ID=%s", taskID)}, w.commonEnvVars()...)
+	for key, value := range assignment.EnvVars {
+		envVars = append(envVars, fmt.Sprintf("%s=%s", key, value))
+	}
+
+	setupEvents := newSetupEventReporter(w.config.ServerRootURL, assignment)
+
+	return &TaskParams{
+		TaskID:          assignment.TaskID,
+		ExecutionID:     assignment.ExecutionID,
+		Task:            task,
+		EnvVars:         envVars,
+		InstanceShape:   assignment.InstanceShape,
+		Runtime:         types.TaskRuntimeWorkflow,
+		WorkflowRuntime: assignment.WorkflowRuntime,
+		SetupEvents:     setupEvents,
+	}
+}
+
+func (w *Worker) prepareAgentTaskParams(assignment *types.TaskAssignmentMessage) *TaskParams {
 	task := assignment.Task
 
 	// Resolve Docker image.
@@ -867,6 +908,7 @@ func (w *Worker) prepareTaskParams(assignment *types.TaskAssignmentMessage) *Tas
 		DockerImage:   dockerImage,
 		Sidecars:      sidecars,
 		InstanceShape: assignment.InstanceShape,
+		Runtime:       assignment.Runtime,
 		SetupEvents:   setupEvents,
 	}
 }
@@ -968,7 +1010,26 @@ func (w *Worker) executeTask(ctx context.Context, taskCancel context.CancelFunc,
 	}()
 
 	taskID := assignment.TaskID
-	params := w.prepareTaskParams(assignment)
+	params, err := w.prepareTaskParams(assignment)
+	if err != nil {
+		result = metrics.TaskResultFailed
+		metricsPhase, metricsReason := taskFailureLabels(err)
+		exitCode := failureExitCode(err)
+		metrics.RecordTaskFailure(metricsPhase, metricsReason)
+		metrics.AddTaskEvent(ctx, "task.failed",
+			attribute.String("failure.phase", string(metricsPhase)),
+			attribute.String("failure.reason", string(metricsReason)),
+			attribute.String("error.message", err.Error()),
+		)
+		span.SetAttributes(attribute.String("failure.reason", string(metricsReason)), attribute.Int("exit_code", exitCode))
+		span.RecordError(err)
+		span.SetStatus(codes.Error, string(metricsReason))
+		log.Errorf(ctx, "Task preparation failed: taskID=%s, error=%v", taskID, err)
+		if statusErr := w.sendTaskFailed(taskID, assignment.ExecutionID, userFacingTaskError(err), metricsReason, exitCode, taskFailureDetails(err)); statusErr != nil {
+			log.Errorf(ctx, "Failed to send task failed message: %v", statusErr)
+		}
+		return
+	}
 	finishLogs := func() {
 		flushCtx, cancel := context.WithTimeout(context.Background(), tasklogs.ShutdownTimeout)
 		defer cancel()

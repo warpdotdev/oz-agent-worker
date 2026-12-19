@@ -196,6 +196,11 @@ type TaskParams struct {
 	// requests/limits (Kubernetes). Backends that cannot enforce a shape (direct) ignore it.
 	InstanceShape *types.InstanceShape
 
+	// Runtime identifies the execution runtime ("" / "agent" for standard oz agent
+	// tasks, "workflow" for durable workflow runner activations).
+	Runtime         string
+	WorkflowRuntime *types.WorkflowRuntimeConfig
+
 	// SetupEvents reports worker-observed setup phase durations to warp-server.
 	// It may be nil, and all of its methods are safe to call on a nil reporter.
 	SetupEvents *setupEventReporter

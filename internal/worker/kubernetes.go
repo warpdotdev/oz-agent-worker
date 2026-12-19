@@ -194,6 +194,13 @@ func NewKubernetesBackend(ctx context.Context, config KubernetesBackendConfig) (
 
 // ExecuteTask runs the agent in a Kubernetes Job.
 func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams) (res ExecuteResult) {
+	if params.Runtime == types.TaskRuntimeWorkflow {
+		return executeError(newBackendFailure(
+			metrics.TaskFailurePhaseBackend,
+			metrics.TaskFailureReasonUnknown,
+			fmt.Errorf("kubernetes backend does not support runtime %q", params.Runtime),
+		))
+	}
 	configuredEnv := envSliceFromMap(b.config.TaskEnv)
 	if b.config.PodTemplate != nil {
 		for _, container := range b.config.PodTemplate.Containers {

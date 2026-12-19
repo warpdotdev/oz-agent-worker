@@ -15,6 +15,7 @@ import (
 	"github.com/warpdotdev/oz-agent-worker/internal/metrics"
 	tasklogs "github.com/warpdotdev/oz-agent-worker/internal/tasktelemetry/log"
 	"github.com/warpdotdev/oz-agent-worker/internal/tasktelemetry/tracing"
+	"github.com/warpdotdev/oz-agent-worker/internal/types"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -120,13 +121,15 @@ func prepareTaskGitConfig(workspaceDir string, usingTargetDir bool) (string, fun
 
 // DirectBackendConfig holds configuration specific to the direct (non-containerized) backend.
 type DirectBackendConfig struct {
-	WorkspaceRoot   string
-	TargetDir       string // If set, run all tasks in this directory instead of creating per-task workspaces.
-	OzPath          string // Path to the oz CLI binary. If empty, looks up "oz" in PATH.
-	SetupCommand    string
-	TeardownCommand string
-	NoCleanup       bool
-	Env             map[string]string
+	WorkspaceRoot      string
+	TargetDir          string // If set, run all tasks in this directory instead of creating per-task workspaces.
+	OzPath             string // Path to the oz CLI binary. If empty, looks up "oz" in PATH.
+	SetupCommand       string
+	TeardownCommand    string
+	NoCleanup          bool
+	Env                map[string]string
+	WorkflowRunnerCmd  string
+	WorkflowRunnerArgs []string
 }
 
 // DirectBackend executes tasks directly on the host without Docker.
@@ -180,6 +183,9 @@ func NewDirectBackend(ctx context.Context, config DirectBackendConfig) (*DirectB
 
 // ExecuteTask runs the agent directly on the host.
 func (b *DirectBackend) ExecuteTask(ctx context.Context, params *TaskParams) (result ExecuteResult) {
+	if params.Runtime == types.TaskRuntimeWorkflow {
+		return b.executeWorkflowTask(ctx, params)
+	}
 	_, workspace := tracing.Tracer(ctx).Start(ctx, "self_hosted_worker.workspace_prepare",
 		trace.WithAttributes(attribute.String("phase", "workspace_prepare")))
 	defer func() {
@@ -358,6 +364,104 @@ func (b *DirectBackend) ExecuteTask(ctx context.Context, params *TaskParams) (re
 	}
 
 	log.Infof(ctx, "Task %s execution completed successfully", taskID)
+	return executeCompleted()
+}
+
+func (b *DirectBackend) executeWorkflowTask(ctx context.Context, params *TaskParams) (result ExecuteResult) {
+	_, workspace := tracing.Tracer(ctx).Start(ctx, "self_hosted_worker.workspace_prepare",
+		trace.WithAttributes(attribute.String("phase", "workspace_prepare")))
+	defer func() {
+		tracing.RecordError(workspace, result.Error)
+		workspace.End()
+	}()
+
+	if err := validateMetadataEnvConflicts(params.EnvVars, append(envSliceFromMap(b.config.Env), os.Environ()...)); err != nil {
+		return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonWorkspaceSetup, err))
+	}
+	params.Logs.AddEnv(b.config.Env)
+
+	runnerCmd := strings.TrimSpace(b.config.WorkflowRunnerCmd)
+	if runnerCmd == "" {
+		return executeError(newBackendFailure(
+			metrics.TaskFailurePhaseBackend,
+			metrics.TaskFailureReasonAgentInvocation,
+			errors.New("workflow runtime requires backend.direct.workflow_runner_cmd to be configured"),
+		))
+	}
+
+	taskID := params.TaskID
+	if err := validateTaskIDForPath(taskID); err != nil {
+		return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonWorkspaceSetup, fmt.Errorf("invalid task ID for workspace path: %w", err)))
+	}
+	prefix := "workflow-" + taskID + "-"
+	if params.ExecutionID != "" {
+		if err := validateTaskIDForPath(params.ExecutionID); err != nil {
+			return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonWorkspaceSetup, fmt.Errorf("invalid execution ID for workspace path: %w", err)))
+		}
+		prefix = "workflow-" + taskID + "-" + params.ExecutionID + "-"
+	}
+
+	parentDir := b.config.WorkspaceRoot
+	if parentDir != "" {
+		if err := os.MkdirAll(parentDir, 0700); err != nil {
+			return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonWorkspaceSetup, fmt.Errorf("failed to create workspace root %s: %w", parentDir, err)))
+		}
+	}
+	workDir, err := os.MkdirTemp(parentDir, prefix)
+	if err != nil {
+		return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonWorkspaceSetup, fmt.Errorf("failed to create workflow workspace: %w", err)))
+	}
+	defer func() {
+		if b.config.NoCleanup {
+			log.Infof(ctx, "Skipping cleanup for workflow workspace: %s", workDir)
+			return
+		}
+		if err := os.RemoveAll(workDir); err != nil {
+			log.Warnf(ctx, "Failed to remove workflow workspace %s: %v", workDir, err)
+		}
+	}()
+	workspace.End()
+
+	args := append([]string(nil), b.config.WorkflowRunnerArgs...)
+	if params.WorkflowRuntime != nil && len(params.WorkflowRuntime.Command) > 0 {
+		args = append(args, params.WorkflowRuntime.Command...)
+	}
+
+	envVars := make([]string, len(params.EnvVars))
+	copy(envVars, params.EnvVars)
+	for key, value := range b.config.Env {
+		envVars = append(envVars, fmt.Sprintf("%s=%s", key, value))
+	}
+
+	cmd := exec.CommandContext(ctx, runnerCmd, args...) // #nosec G204 -- workflow_runner_cmd is explicit operator configuration.
+	cmd.Dir = workDir
+	cmd.Env = mergeEnvVars(hostBaseEnv(), envVars)
+	stdout, flushStdout := params.Logs.Output(ctx, "workflow.stdout", os.Stdout)
+	stderr, flushStderr := params.Logs.Output(ctx, "workflow.stderr", os.Stderr)
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	defer flushStdout()
+	defer flushStderr()
+
+	log.Infof(ctx, "Running workflow runner in workspace %s", workDir)
+	log.Debugf(ctx, "Command: %s %s", runnerCmd, strings.Join(args, " "))
+
+	_, execution := tracing.Tracer(ctx).Start(ctx, "self_hosted_worker.execution",
+		trace.WithAttributes(attribute.String("phase", "execution")))
+	err = runTaskCommand(cmd, params.Logs)
+	tracing.RecordError(execution, err)
+	execution.End()
+	if err != nil {
+		if ctx.Err() != nil {
+			return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonTaskCancelled, ctx.Err()))
+		}
+		wrapped := fmt.Errorf("workflow runner exited with error: %w", err)
+		if exitCode, ok := agentExitCode(err); ok {
+			return executeError(newBackendFailureWithExitCode(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonAgentInvocation, wrapped, exitCode))
+		}
+		return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonAgentInvocation, wrapped))
+	}
+
+	log.Infof(ctx, "Workflow task %s execution completed successfully", taskID)
 	return executeCompleted()
 }
 

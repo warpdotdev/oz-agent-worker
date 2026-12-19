@@ -61,17 +61,20 @@ type DockerConfig struct {
 	ImagePullPolicy      string            `yaml:"image_pull_policy" validate:"omitempty,oneof=Always Never IfNotPresent"`
 	SidecarImage         string            `yaml:"sidecar_image" validate:"omitempty,no_whitespace"`
 	SidecarImageMappings map[string]string `yaml:"sidecar_image_mappings"`
+	WorkflowRunnerImage  string            `yaml:"workflow_runner_image,omitempty" validate:"omitempty,no_whitespace"`
 	Environment          []EnvEntry        `yaml:"environment" validate:"dive"`
 }
 
 // DirectConfig holds direct-backend-specific configuration.
 type DirectConfig struct {
-	WorkspaceRoot   string     `yaml:"workspace_root"`
-	TargetDir       string     `yaml:"target_dir"`
-	OzPath          string     `yaml:"oz_path"`
-	SetupCommand    string     `yaml:"setup_command"`
-	TeardownCommand string     `yaml:"teardown_command"`
-	Environment     []EnvEntry `yaml:"environment" validate:"dive"`
+	WorkspaceRoot      string     `yaml:"workspace_root"`
+	TargetDir          string     `yaml:"target_dir"`
+	OzPath             string     `yaml:"oz_path"`
+	SetupCommand       string     `yaml:"setup_command"`
+	TeardownCommand    string     `yaml:"teardown_command"`
+	WorkflowRunnerCmd  string     `yaml:"workflow_runner_cmd,omitempty"`
+	WorkflowRunnerArgs []string   `yaml:"workflow_runner_args,omitempty"`
+	Environment        []EnvEntry `yaml:"environment" validate:"dive"`
 }
 
 // KubernetesConfig holds Kubernetes-backend-specific configuration.

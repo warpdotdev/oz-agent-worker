@@ -49,7 +49,8 @@ type DockerBackendConfig struct {
 	// are resolved before use: PullPolicyAlways, PullPolicyIfNotPresent, or PullPolicyNever. An
 	// empty value defaults to PullPolicyAlways, preserving the backend's original
 	// unconditional-pull behavior for installations that don't set it.
-	ImagePullPolicy string
+	ImagePullPolicy     string
+	WorkflowRunnerImage string
 }
 
 type sidecarVolumeState struct {
@@ -141,7 +142,10 @@ func (b *DockerBackend) ExecuteTask(ctx context.Context, params *TaskParams) (re
 	params.Logs.AddEnv(b.config.Env)
 	labels, key, containerName := b.dockerUnitIdentity(params)
 	dockerClient := b.dockerClient
-	imageName := params.DockerImage
+	imageName, err := b.resolveImageName(params)
+	if err != nil {
+		return executeError(err)
+	}
 
 	log.Debugf(ctx, "Using Docker image: %s", imageName)
 
@@ -156,45 +160,23 @@ func (b *DockerBackend) ExecuteTask(ctx context.Context, params *TaskParams) (re
 	}
 
 	// Prepare all sidecar volumes (Warp agent sidecar + any additional sidecars).
-	// Report the phase only when the task has sidecars, matching the Kubernetes
-	// backend; zero-sidecar tasks would otherwise emit ~0ms samples that skew
-	// the phase percentiles.
-	doneSidecarPrep := params.SetupEvents.startPhaseIf(ctx, SetupEventSidecarPrep, len(params.Sidecars) > 0)
-	sidecarBinds, err := b.prepareSidecars(ctx, dockerClient, params.Sidecars, labels)
-	if err != nil {
-		doneSidecarPrep(true)
-		return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonSidecarPrep, err))
+	// Workflow tasks do not use the /agent sidecar.
+	var sidecarBinds []string
+	if params.Runtime != types.TaskRuntimeWorkflow {
+		// Report the phase only when the task has sidecars, matching the Kubernetes
+		// backend; zero-sidecar tasks would otherwise emit ~0ms samples that skew
+		// the phase percentiles.
+		doneSidecarPrep := params.SetupEvents.startPhaseIf(ctx, SetupEventSidecarPrep, len(params.Sidecars) > 0)
+		sidecarBinds, err = b.prepareSidecars(ctx, dockerClient, params.Sidecars, labels)
+		if err != nil {
+			doneSidecarPrep(true)
+			return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonSidecarPrep, err))
+		}
+		doneSidecarPrep(false)
 	}
-	doneSidecarPrep(false)
-
-	// Start with common env vars, then append backend-specific config env vars.
-	envVars := make([]string, len(params.EnvVars))
-	copy(envVars, params.EnvVars)
-	for key, value := range b.config.Env {
-		envVars = append(envVars, fmt.Sprintf("%s=%s", key, value))
-	}
-
-	// Build Docker-specific command: entrypoint prefix + base args.
-	cmd := append([]string{"/agent/entrypoint.sh"}, params.BaseArgs...)
 
 	log.Debugf(ctx, "Creating Docker container with image=%s", imageName)
-
-	containerConfig := &container.Config{
-		Image:      imageName,
-		Cmd:        cmd,
-		Env:        envVars,
-		WorkingDir: "/workspace",
-		Labels:     labels,
-	}
-
-	// Sidecar binds come first, then user-configured volumes.
-	binds := sidecarBinds
-	binds = append(binds, b.config.Volumes...)
-
-	hostConfig := &container.HostConfig{
-		Binds:     binds,
-		Resources: dockerResourcesForShape(params.InstanceShape),
-	}
+	containerConfig, hostConfig := b.buildContainerConfigs(params, imageName, sidecarBinds, labels)
 
 	doneContainerStart := params.SetupEvents.startEventAt(ctx, SetupEventContainerStart, time.Now())
 	// Transport and server failures cannot prove that the daemon created no container.
@@ -298,6 +280,74 @@ func (b *DockerBackend) ExecuteTask(ctx context.Context, params *TaskParams) (re
 
 	log.Infof(ctx, "Task %s execution completed successfully", params.TaskID)
 	return executeCompleted()
+}
+
+func (b *DockerBackend) resolveImageName(params *TaskParams) (string, error) {
+	if params.Runtime != types.TaskRuntimeWorkflow {
+		return params.DockerImage, nil
+	}
+	if params.WorkflowRuntime != nil && strings.TrimSpace(params.WorkflowRuntime.Image) != "" {
+		return params.WorkflowRuntime.Image, nil
+	}
+	if strings.TrimSpace(b.config.WorkflowRunnerImage) != "" {
+		return b.config.WorkflowRunnerImage, nil
+	}
+	return "", newBackendFailure(
+		metrics.TaskFailurePhaseBackend,
+		metrics.TaskFailureReasonInvalidImage,
+		errors.New("workflow runtime requires an image via workflow_runtime.image or backend.docker.workflow_runner_image"),
+	)
+}
+
+func (b *DockerBackend) buildContainerConfigs(
+	params *TaskParams,
+	imageName string,
+	sidecarBinds []string,
+	labels map[string]string,
+) (*container.Config, *container.HostConfig) {
+	envVars := make([]string, len(params.EnvVars))
+	copy(envVars, params.EnvVars)
+	for key, value := range b.config.Env {
+		envVars = append(envVars, fmt.Sprintf("%s=%s", key, value))
+	}
+
+	if params.Runtime == types.TaskRuntimeWorkflow {
+		var cmd []string
+		if params.WorkflowRuntime != nil && len(params.WorkflowRuntime.Command) > 0 {
+			cmd = append([]string(nil), params.WorkflowRuntime.Command...)
+		}
+		binds := append([]string(nil), b.config.Volumes...)
+		containerConfig := &container.Config{
+			Image:  imageName,
+			Cmd:    cmd,
+			Env:    envVars,
+			Labels: labels,
+		}
+		hostConfig := &container.HostConfig{
+			Binds:      binds,
+			ExtraHosts: []string{"host.docker.internal:host-gateway"},
+			Resources:  dockerResourcesForShape(params.InstanceShape),
+		}
+		return containerConfig, hostConfig
+	}
+
+	cmd := append([]string{"/agent/entrypoint.sh"}, params.BaseArgs...)
+	containerConfig := &container.Config{
+		Image:      imageName,
+		Cmd:        cmd,
+		Env:        envVars,
+		WorkingDir: "/workspace",
+		Labels:     labels,
+	}
+
+	// Sidecar binds come first, then user-configured volumes.
+	binds := sidecarBinds
+	binds = append(binds, b.config.Volumes...)
+	hostConfig := &container.HostConfig{
+		Binds:     binds,
+		Resources: dockerResourcesForShape(params.InstanceShape),
+	}
+	return containerConfig, hostConfig
 }
 
 // dockerResourcesForShape maps an instance shape to Docker container resource limits.

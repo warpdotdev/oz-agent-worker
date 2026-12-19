@@ -331,13 +331,16 @@ func mergeConfig(fileConfig *config.FileConfig) (worker.Config, error) {
 			mergedEnv[k] = v
 		}
 
-		var workspaceRoot, targetDir, ozPath, setupCmd, teardownCmd string
+		var workspaceRoot, targetDir, ozPath, setupCmd, teardownCmd, workflowRunnerCmd string
+		var workflowRunnerArgs []string
 		if fileConfig != nil && fileConfig.Backend.Direct != nil {
 			workspaceRoot = fileConfig.Backend.Direct.WorkspaceRoot
 			targetDir = fileConfig.Backend.Direct.TargetDir
 			ozPath = fileConfig.Backend.Direct.OzPath
 			setupCmd = fileConfig.Backend.Direct.SetupCommand
 			teardownCmd = fileConfig.Backend.Direct.TeardownCommand
+			workflowRunnerCmd = fileConfig.Backend.Direct.WorkflowRunnerCmd
+			workflowRunnerArgs = append([]string(nil), fileConfig.Backend.Direct.WorkflowRunnerArgs...)
 		}
 
 		// CLI --target-dir overrides config file.
@@ -346,13 +349,15 @@ func mergeConfig(fileConfig *config.FileConfig) (worker.Config, error) {
 		}
 
 		wc.Direct = &worker.DirectBackendConfig{
-			WorkspaceRoot:   workspaceRoot,
-			TargetDir:       targetDir,
-			OzPath:          ozPath,
-			SetupCommand:    setupCmd,
-			TeardownCommand: teardownCmd,
-			NoCleanup:       noCleanup,
-			Env:             mergedEnv,
+			WorkspaceRoot:      workspaceRoot,
+			TargetDir:          targetDir,
+			OzPath:             ozPath,
+			SetupCommand:       setupCmd,
+			TeardownCommand:    teardownCmd,
+			NoCleanup:          noCleanup,
+			Env:                mergedEnv,
+			WorkflowRunnerCmd:  workflowRunnerCmd,
+			WorkflowRunnerArgs: workflowRunnerArgs,
 		}
 
 	case "command":
@@ -400,20 +405,22 @@ func mergeConfig(fileConfig *config.FileConfig) (worker.Config, error) {
 
 		// Merge volumes: config file + CLI (concatenated).
 		var volumes []string
-		var imagePullPolicy string
+		var imagePullPolicy, workflowRunnerImage string
 		if fileConfig != nil && fileConfig.Backend.Docker != nil {
 			volumes = append(volumes, fileConfig.Backend.Docker.Volumes...)
 			imagePullPolicy = fileConfig.Backend.Docker.ImagePullPolicy
 			legacySidecarImage = fileConfig.Backend.Docker.SidecarImage
 			sidecarImageMappings = fileConfig.Backend.Docker.SidecarImageMappings
+			workflowRunnerImage = fileConfig.Backend.Docker.WorkflowRunnerImage
 		}
 		volumes = append(volumes, CLI.Volumes...)
 
 		wc.Docker = &worker.DockerBackendConfig{
-			NoCleanup:       noCleanup,
-			Volumes:         volumes,
-			Env:             mergedEnv,
-			ImagePullPolicy: imagePullPolicy,
+			NoCleanup:           noCleanup,
+			Volumes:             volumes,
+			Env:                 mergedEnv,
+			ImagePullPolicy:     imagePullPolicy,
+			WorkflowRunnerImage: workflowRunnerImage,
 		}
 	}
 

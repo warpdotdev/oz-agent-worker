@@ -49,7 +49,10 @@ func TestSidecarImageMappingsBackends(t *testing.T) {
 			}
 			original := append([]types.SidecarMount(nil), assignment.AdditionalSidecars...)
 			w := &Worker{ctx: context.Background(), config: Config{SidecarImageMappings: remapper}}
-			params := w.prepareTaskParams(assignment)
+			params, err := w.prepareTaskParams(assignment)
+			if err != nil {
+				t.Fatal(err)
+			}
 			want := append([]types.SidecarMount{{Image: "mirror.example/agent:v123", MountPath: "/agent"}}, original...)
 			want[1].Image = "mirror.example/claude:approved"
 			want[2].Image = "mirror.example/computer-use@" + digest
@@ -168,12 +171,20 @@ func TestSidecarImageMappingsPreserveAssignedSidecars(t *testing.T) {
 		assignment.AdditionalSidecars[0],
 		{Image: "mirror.example/claude:approved", MountPath: "/mnt/other", ReadWrite: true},
 	}
-	if got := w.prepareTaskParams(assignment).Sidecars; !reflect.DeepEqual(got, want) {
+	params, err := w.prepareTaskParams(assignment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := params.Sidecars; !reflect.DeepEqual(got, want) {
 		t.Fatalf("sidecars = %+v, want %+v", got, want)
 	}
 	assignment.SidecarImage = ""
 	assignment.AdditionalSidecars = nil
-	if got := w.prepareTaskParams(assignment).Sidecars; len(got) != 0 {
+	params, err = w.prepareTaskParams(assignment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := params.Sidecars; len(got) != 0 {
 		t.Fatalf("empty assignment injected sidecars: %+v", got)
 	}
 }

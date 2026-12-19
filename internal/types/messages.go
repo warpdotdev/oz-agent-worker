@@ -166,6 +166,17 @@ type TelemetryBootstrapToken struct {
 	ExpiresAt string `json:"expires_at"`
 }
 
+const (
+	TaskRuntimeAgent    = "agent"
+	TaskRuntimeWorkflow = "workflow"
+)
+
+// WorkflowRuntimeConfig carries runtime-specific launch overrides for workflow tasks.
+type WorkflowRuntimeConfig struct {
+	Image   string   `json:"image,omitempty"`
+	Command []string `json:"command,omitempty"`
+}
+
 // TaskAssignmentMessage is sent from server to worker when a task is available
 type TaskAssignmentMessage struct {
 	TaskID string `json:"task_id"`
@@ -188,7 +199,9 @@ type TaskAssignmentMessage struct {
 	// InstanceShape, when set, is the runner's resolved compute size. Containerized
 	// backends size the task container/pod from it; omitted when the run has no explicit
 	// runner instance shape, in which case the worker keeps its default sizing.
-	InstanceShape *InstanceShape `json:"instance_shape,omitempty"`
+	InstanceShape   *InstanceShape         `json:"instance_shape,omitempty"`
+	Runtime         string                 `json:"runtime,omitempty"`
+	WorkflowRuntime *WorkflowRuntimeConfig `json:"workflow_runtime,omitempty"`
 }
 
 // TaskClaimedMessage is sent from worker to server after successfully claiming a task

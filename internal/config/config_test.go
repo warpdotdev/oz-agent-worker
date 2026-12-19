@@ -763,6 +763,70 @@ backend:
 	})
 }
 
+func TestLoadWorkflowRunnerConfig(t *testing.T) {
+	t.Run("direct workflow runner cmd and args", func(t *testing.T) {
+		path := writeTestConfig(t, `
+worker_id: "direct-worker"
+backend:
+  direct:
+    workflow_runner_cmd: "/usr/local/bin/node"
+    workflow_runner_args:
+      - "/opt/workflow-runner/dist/index.js"
+      - "--warm-wait=30"
+`)
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Backend.Direct == nil {
+			t.Fatal("expected direct backend to be set")
+		}
+		if cfg.Backend.Direct.WorkflowRunnerCmd != "/usr/local/bin/node" {
+			t.Errorf("workflow_runner_cmd = %q, want %q", cfg.Backend.Direct.WorkflowRunnerCmd, "/usr/local/bin/node")
+		}
+		wantArgs := []string{"/opt/workflow-runner/dist/index.js", "--warm-wait=30"}
+		if len(cfg.Backend.Direct.WorkflowRunnerArgs) != len(wantArgs) {
+			t.Fatalf("workflow_runner_args = %v, want %v", cfg.Backend.Direct.WorkflowRunnerArgs, wantArgs)
+		}
+		for i, want := range wantArgs {
+			if cfg.Backend.Direct.WorkflowRunnerArgs[i] != want {
+				t.Errorf("workflow_runner_args[%d] = %q, want %q", i, cfg.Backend.Direct.WorkflowRunnerArgs[i], want)
+			}
+		}
+	})
+
+	t.Run("docker workflow runner image", func(t *testing.T) {
+		path := writeTestConfig(t, `
+worker_id: "docker-worker"
+backend:
+  docker:
+    workflow_runner_image: "registry.example/oz-workflow-runner:v1"
+`)
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Backend.Docker == nil {
+			t.Fatal("expected docker backend to be set")
+		}
+		if cfg.Backend.Docker.WorkflowRunnerImage != "registry.example/oz-workflow-runner:v1" {
+			t.Errorf("workflow_runner_image = %q, want %q", cfg.Backend.Docker.WorkflowRunnerImage, "registry.example/oz-workflow-runner:v1")
+		}
+	})
+
+	t.Run("docker rejects workflow_runner_image with whitespace", func(t *testing.T) {
+		path := writeTestConfig(t, `
+worker_id: "docker-worker"
+backend:
+  docker:
+    workflow_runner_image: "bad image:v1"
+`)
+		if _, err := Load(path); err == nil {
+			t.Fatal("expected error for workflow_runner_image with whitespace")
+		}
+	})
+}
+
 func TestLoadKubernetesSidecarImage(t *testing.T) {
 	t.Run("parses sidecar_image when set", func(t *testing.T) {
 		path := writeTestConfig(t, `

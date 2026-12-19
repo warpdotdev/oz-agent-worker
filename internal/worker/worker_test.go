@@ -1156,13 +1156,16 @@ func TestPrepareTaskParamsTeamShareConditional(t *testing.T) {
 
 	t.Run("includes --share team:edit for team-owned task", func(t *testing.T) {
 		w := newWorker()
-		params := w.prepareTaskParams(&types.TaskAssignmentMessage{
+		params, err := w.prepareTaskParams(&types.TaskAssignmentMessage{
 			TaskID: "task-1",
 			Task: &types.Task{
 				ID:    "task-1",
 				Owner: &types.TaskOwner{Type: "TEAM", Id: 42},
 			},
 		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if !containsShareTeamEdit(params.BaseArgs) {
 			t.Fatalf("expected --share team:edit in args for team-owned task, got %v", params.BaseArgs)
 		}
@@ -1170,13 +1173,16 @@ func TestPrepareTaskParamsTeamShareConditional(t *testing.T) {
 
 	t.Run("omits --share team:edit for user-owned task", func(t *testing.T) {
 		w := newWorker()
-		params := w.prepareTaskParams(&types.TaskAssignmentMessage{
+		params, err := w.prepareTaskParams(&types.TaskAssignmentMessage{
 			TaskID: "task-2",
 			Task: &types.Task{
 				ID:    "task-2",
 				Owner: &types.TaskOwner{Type: "USER", Id: 99},
 			},
 		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if containsShareTeamEdit(params.BaseArgs) {
 			t.Fatalf("did not expect --share team:edit in args for user-owned task, got %v", params.BaseArgs)
 		}
@@ -1184,12 +1190,15 @@ func TestPrepareTaskParamsTeamShareConditional(t *testing.T) {
 
 	t.Run("omits --share team:edit when owner is nil", func(t *testing.T) {
 		w := newWorker()
-		params := w.prepareTaskParams(&types.TaskAssignmentMessage{
+		params, err := w.prepareTaskParams(&types.TaskAssignmentMessage{
 			TaskID: "task-3",
 			Task: &types.Task{
 				ID: "task-3",
 			},
 		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if containsShareTeamEdit(params.BaseArgs) {
 			t.Fatalf("did not expect --share team:edit in args when owner is nil, got %v", params.BaseArgs)
 		}
@@ -1207,21 +1216,27 @@ func TestPrepareTaskParamsThreadsInstanceShape(t *testing.T) {
 
 	t.Run("threads shape when present", func(t *testing.T) {
 		shape := &types.InstanceShape{Vcpus: 4, MemoryGb: 16}
-		params := w.prepareTaskParams(&types.TaskAssignmentMessage{
+		params, err := w.prepareTaskParams(&types.TaskAssignmentMessage{
 			TaskID:        "task-1",
 			Task:          &types.Task{ID: "task-1"},
 			InstanceShape: shape,
 		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if params.InstanceShape != shape {
 			t.Fatalf("InstanceShape = %v, want %v", params.InstanceShape, shape)
 		}
 	})
 
 	t.Run("nil shape when absent", func(t *testing.T) {
-		params := w.prepareTaskParams(&types.TaskAssignmentMessage{
+		params, err := w.prepareTaskParams(&types.TaskAssignmentMessage{
 			TaskID: "task-2",
 			Task:   &types.Task{ID: "task-2"},
 		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if params.InstanceShape != nil {
 			t.Fatalf("InstanceShape = %v, want nil", params.InstanceShape)
 		}
@@ -1237,10 +1252,13 @@ func TestPrepareTaskParamsIncludesServerRootURLForHarnessSupport(t *testing.T) {
 		},
 	}
 
-	params := w.prepareTaskParams(&types.TaskAssignmentMessage{
+	params, err := w.prepareTaskParams(&types.TaskAssignmentMessage{
 		TaskID: "task-1",
 		Task:   &types.Task{ID: "task-1"},
 	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	want := warpServerRootURLEnv + "=https://staging.example.com"
 	for _, entry := range params.EnvVars {
@@ -1273,21 +1291,27 @@ func TestPrepareTaskParamsAdditionalOzArgs(t *testing.T) {
 
 	t.Run("forwards server supplemental oz args", func(t *testing.T) {
 		w := newWorker()
-		params := w.prepareTaskParams(&types.TaskAssignmentMessage{
+		params, err := w.prepareTaskParams(&types.TaskAssignmentMessage{
 			TaskID:           "task-skip",
 			Task:             &types.Task{ID: "task-skip"},
 			AdditionalOzArgs: []string{"--skip-initial-turn"},
 		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if !containsSkipInitialTurn(params.BaseArgs) {
 			t.Fatalf("expected --skip-initial-turn in args, got %v", params.BaseArgs)
 		}
 	})
 	t.Run("does not add omitted supplemental oz args", func(t *testing.T) {
 		w := newWorker()
-		params := w.prepareTaskParams(&types.TaskAssignmentMessage{
+		params, err := w.prepareTaskParams(&types.TaskAssignmentMessage{
 			TaskID: "task-no-skip",
 			Task:   &types.Task{ID: "task-no-skip"},
 		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if containsSkipInitialTurn(params.BaseArgs) {
 			t.Fatalf("did not expect --skip-initial-turn in args, got %v", params.BaseArgs)
 		}
