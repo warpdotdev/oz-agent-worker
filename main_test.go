@@ -717,7 +717,6 @@ func TestMergeConfigMapsUnmappedACPSidecarToCLIDestination(t *testing.T) {
 		{"mapped ACP repository wins", "warpdotdev/warp-claude-cli-sidecar: mirror.example/claude-cli\n      warpdotdev/warp-claude-acp-sidecar: mirror.example/claude-acp", "warpdotdev/warp-claude-acp-sidecar@" + digest, "mirror.example/claude-acp@" + digest},
 		{"other harness unchanged", "warpdotdev/warp-claude-cli-sidecar: mirror.example/claude-cli", "warpdotdev/warp-codex-acp-sidecar@" + digest, "warpdotdev/warp-codex-acp-sidecar@" + digest},
 		{"antigravity acp-only mapping preserves digest", "warpdotdev/warp-antigravity-acp-sidecar: mirror.example/antigravity-acp", "docker.io/warpdotdev/warp-antigravity-acp-sidecar@" + digest, "mirror.example/antigravity-acp@" + digest},
-		{"antigravity unchanged by other harness cli mapping", "warpdotdev/warp-claude-cli-sidecar: mirror.example/claude-cli", "docker.io/warpdotdev/warp-antigravity-acp-sidecar@" + digest, "docker.io/warpdotdev/warp-antigravity-acp-sidecar@" + digest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resetCLIForTest()

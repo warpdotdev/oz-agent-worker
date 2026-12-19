@@ -54,9 +54,10 @@ backend:
   are injected.
 - Claude Code, Codex, and Antigravity runs driven over the Agent Client Protocol
   (ACP) are assigned the harness's ACP sidecar,
-  `docker.io/warpdotdev/warp-{harness}-acp-sidecar`, pinned by digest
-  (Antigravity is ACP-only, using `docker.io/warpdotdev/warp-antigravity-acp-sidecar`
-  with no CLI sidecar fallback). When a harness's CLI sidecar repository
+  `docker.io/warpdotdev/warp-{harness}-acp-sidecar`, pinned by digest.
+  Antigravity has no CLI image. To mirror it, map
+  `docker.io/warpdotdev/warp-antigravity-acp-sidecar` directly.
+- When a harness's CLI sidecar repository
   (`docker.io/warpdotdev/warp-{harness}-cli-sidecar`) is mapped and its ACP
   repository is not, the worker maps the ACP repository to the CLI destination,
   at the destination's pinned version or `latest`. Those runs then use your
