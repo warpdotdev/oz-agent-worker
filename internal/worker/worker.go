@@ -90,6 +90,7 @@ type Worker struct {
 	tasksMutex          sync.Mutex
 	taskWG              sync.WaitGroup
 	cancellationWG      sync.WaitGroup
+	logDrainer          taskLogDrainer
 	shuttingDown        bool
 	oneShot             oneShotState
 	backend             Backend
@@ -970,12 +971,9 @@ func (w *Worker) executeTask(ctx context.Context, taskCancel context.CancelFunc,
 
 	taskID := assignment.TaskID
 	params := w.prepareTaskParams(assignment)
-	finishLogs := func() {
-		flushCtx, cancel := context.WithTimeout(context.Background(), tasklogs.ShutdownTimeout)
-		defer cancel()
-		params.Logs.Shutdown(flushCtx)
-	}
-	defer finishLogs()
+	defer func() {
+		w.logDrainer.DrainAsync(params.Logs)
+	}()
 	if w.config.CollectTaskLogs {
 		reporter, err := tasklogs.New(w.ctx, w.config.ServerRootURL, w.config.WorkerID, w.config.BackendType, assignment)
 		if err != nil {
@@ -1024,7 +1022,6 @@ func (w *Worker) executeTask(ctx context.Context, taskCancel context.CancelFunc,
 			)
 			span.SetStatus(codes.Ok, "task cancelled by user request")
 			log.Infof(ctx, "Task execution cancelled by user request: taskID=%s", taskID)
-			finishLogs()
 			if statusErr := w.sendTaskCancelled(taskID, assignment.ExecutionID, "Task cancelled by user request."); statusErr != nil {
 				log.Errorf(ctx, "Failed to send task cancelled message: %v", statusErr)
 			}
@@ -1051,7 +1048,6 @@ func (w *Worker) executeTask(ctx context.Context, taskCancel context.CancelFunc,
 		span.RecordError(err)
 		span.SetStatus(codes.Error, string(metricsReason))
 		log.Errorf(ctx, "Task execution failed: taskID=%s, error=%v", taskID, err)
-		finishLogs()
 		if statusErr := w.sendTaskFailed(taskID, assignment.ExecutionID, userFacingTaskError(err), metricsReason, exitCode, taskFailureDetails(err)); statusErr != nil {
 			log.Errorf(ctx, "Failed to send task failed message: %v", statusErr)
 		}
@@ -1079,7 +1075,6 @@ func (w *Worker) executeTask(ctx context.Context, taskCancel context.CancelFunc,
 	log.Infof(ctx, "Task execution completed successfully: taskID=%s", taskID)
 	metrics.AddTaskEvent(ctx, "task.completed")
 	span.SetStatus(codes.Ok, "task completed")
-	finishLogs()
 	if err := w.sendTaskCompleted(taskID, assignment.ExecutionID, "Task completed successfully"); err != nil {
 		log.Errorf(ctx, "Failed to send task completed message: %v", err)
 	}
@@ -1329,6 +1324,7 @@ func (w *Worker) shutdownTasks() {
 	for _, reporter := range reporters {
 		flushWG.Go(func() { reporter.Shutdown(flushCtx) })
 	}
+	flushWG.Go(func() { w.logDrainer.Wait(flushCtx) })
 	flushed := make(chan struct{})
 	go func() {
 		flushWG.Wait()

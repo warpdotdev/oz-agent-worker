@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -88,6 +90,7 @@ func TestSetupEnvironmentCredentialsRedactedInAgentOutput(t *testing.T) {
 	w := &Worker{config: Config{BackendType: "direct", ServerRootURL: server.URL, CollectTaskLogs: true},
 		ctx: ctx, backend: backend, activeTasks: make(map[taskExecution]activeTask), outbound: newOutboundQueue(8)}
 	w.executeTask(ctx, cancel, nil, logAssignment(server.URL), time.Now())
+	w.logDrainer.Wait(t.Context())
 	text := logPayloads(payloads)
 	if strings.Contains(text, "generated-credential") || !strings.Contains(text, "[REDACTED]") || !strings.Contains(text, "agent.stdout") {
 		t.Fatalf("setup environment credential was not redacted in agent output: %s", text)
@@ -261,6 +264,7 @@ func TestDirectTaskLogLifecycle(t *testing.T) {
 				assignment.EnvVars[warpAPIKeyEnv] = "rejected-api-key"
 			}
 			w.executeTask(ctx, cancel, nil, assignment, time.Now())
+			w.logDrainer.Wait(t.Context())
 			text := logPayloads(payloads)
 			if tc.disabled {
 				if text != "" || calls.Load() != 0 {
@@ -328,6 +332,7 @@ func TestTaskLogsFlushOnCancellationAndPreservingShutdown(t *testing.T) {
 			} else {
 				w.handleTaskCancellation(&types.TaskCancellationMessage{TaskID: "run"})
 				w.taskWG.Wait()
+				w.logDrainer.Wait(t.Context())
 			}
 			if backend.reporter.Context().Err() == nil || !strings.Contains(logPayloads(payloads), "backend pending") {
 				t.Error("reporter was not stopped and flushed")
@@ -516,4 +521,218 @@ func TestKubernetesLogStreamsDeduplicateObservedContainers(t *testing.T) {
 		}
 		seen[name] = true
 	}
+}
+
+func blockingTaskLogServer(t *testing.T) (*httptest.Server, <-chan string, <-chan struct{}, func()) {
+	t.Helper()
+	payloads := make(chan string, 32)
+	exportStarted := make(chan struct{}, 1)
+	releaseExport := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(releaseExport)
+		})
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/graphql/v2":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"issueTaskIdentityToken": map[string]any{
+				"__typename": "IssueTaskIdentityTokenOutput", "token": "task-log-token", "expiresAt": time.Now().Add(time.Hour),
+			}}})
+		case "/otlp/v1/logs":
+			data, _ := io.ReadAll(req.Body)
+			select {
+			case exportStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseExport:
+			case <-req.Context().Done():
+				return
+			}
+			payload := &collector.ExportLogsServiceRequest{}
+			if err := proto.Unmarshal(data, payload); err != nil {
+				t.Error(err)
+			}
+			text, _ := protojson.Marshal(payload)
+			payloads <- string(text)
+		default:
+			if !strings.HasSuffix(req.URL.Path, "/client-events") {
+				t.Errorf("unexpected path %s", req.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}
+	}))
+	// Register server.Close first so LIFO cleanup unblocks handlers before closing.
+	t.Cleanup(server.Close)
+	t.Cleanup(release)
+	return server, payloads, exportStarted, release
+}
+
+type logEmittingBackend struct {
+	err error
+}
+
+func (b *logEmittingBackend) ExecuteTask(ctx context.Context, _ *TaskParams) ExecuteResult {
+	log.Infof(ctx, "backend task output")
+	if b.err != nil {
+		return executeError(b.err)
+	}
+	return executeCompleted()
+}
+func (b *logEmittingBackend) CancelTask(context.Context, *CancelParams) error              { return nil }
+func (b *logEmittingBackend) WatchStandbyExits(context.Context, func(string, int, string)) {}
+func (b *logEmittingBackend) Shutdown(context.Context)                                     {}
+func (b *logEmittingBackend) PreservesTasksOnShutdown() bool                               { return false }
+
+func TestTerminalStatusDoesNotWaitForLogDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantType types.MessageType
+		wantLog  string
+	}{
+		{
+			name:     "completed",
+			wantType: types.MessageTypeTaskCompleted,
+			wantLog:  "Task execution completed successfully",
+		},
+		{
+			name:     "failed",
+			err:      errors.New("boom"),
+			wantType: types.MessageTypeTaskFailed,
+			wantLog:  "Task execution failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, payloads, exportStarted, release := blockingTaskLogServer(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			w := &Worker{
+				config:      Config{ServerRootURL: server.URL, BackendType: "direct", CollectTaskLogs: true},
+				ctx:         ctx,
+				backend:     &logEmittingBackend{err: tc.err},
+				activeTasks: make(map[taskExecution]activeTask),
+				outbound:    newOutboundQueue(8),
+			}
+
+			done := make(chan struct{})
+			go func() {
+				w.executeTask(ctx, cancel, nil, logAssignment(server.URL), time.Now())
+				close(done)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("executeTask blocked on slow OTLP log export")
+			}
+
+			msgs := drainMessages(t, w.outbound.messages)
+			if len(msgs) != 1 || msgs[0].Type != tc.wantType {
+				t.Fatalf("got outbound messages %+v, want single %s", msgs, tc.wantType)
+			}
+
+			select {
+			case <-exportStarted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("background OTLP log drain did not start")
+			}
+			if text := logPayloads(payloads); text != "" {
+				t.Fatalf("expected export to still be blocked, got payloads: %s", text)
+			}
+
+			release()
+			w.logDrainer.Wait(t.Context())
+
+			text := logPayloads(payloads)
+			if !strings.Contains(text, "backend task output") || !strings.Contains(text, tc.wantLog) {
+				t.Fatalf("background drain missed expected logs: %s", text)
+			}
+		})
+	}
+}
+
+func TestShutdownTasksWaitsForPendingBackgroundLogDrains(t *testing.T) {
+	server, payloads, exportStarted, release := blockingTaskLogServer(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	w := &Worker{
+		config:      Config{ServerRootURL: server.URL, BackendType: "direct", CollectTaskLogs: true},
+		ctx:         ctx,
+		backend:     &logEmittingBackend{},
+		activeTasks: make(map[taskExecution]activeTask),
+		outbound:    newOutboundQueue(8),
+		oneShot:     newOneShotState(),
+	}
+
+	w.handleTaskAssignment(logAssignment(server.URL), time.Now())
+	w.taskWG.Wait()
+
+	// Confirm the task has already left activeTasks while its OTLP flush is still in flight.
+	w.tasksMutex.Lock()
+	remaining := len(w.activeTasks)
+	w.tasksMutex.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected activeTasks to be empty after task completion, got %d", remaining)
+	}
+
+	select {
+	case <-exportStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background OTLP log drain did not start")
+	}
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		w.shutdownTasks()
+		close(shutdownDone)
+	}()
+
+	select {
+	case <-shutdownDone:
+		t.Fatal("shutdownTasks returned before pending background log drain finished")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case <-shutdownDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdownTasks did not return after background log drain completed")
+	}
+
+	text := logPayloads(payloads)
+	if !strings.Contains(text, "backend task output") {
+		t.Fatalf("expected flushed logs after graceful shutdown, got: %s", text)
+	}
+}
+
+func TestLogDrainerWaitRespectsContextDeadline(t *testing.T) {
+	server, _, exportStarted, release := blockingTaskLogServer(t)
+	reporter, err := tasklogs.New(t.Context(), server.URL, "worker", "direct", logAssignment(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	log.Infof(log.WithOutput(t.Context(), reporter.ZerologWriter(t.Context())), "blocked log")
+
+	var drainer taskLogDrainer
+	drainer.DrainAsync(reporter)
+	select {
+	case <-exportStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background OTLP log drain did not start")
+	}
+
+	waitCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	drainer.Wait(waitCtx)
+	if time.Since(start) > time.Second {
+		t.Fatalf("Wait did not respect context deadline: elapsed=%s", time.Since(start))
+	}
+
+	release()
+	drainer.Wait(t.Context())
 }
