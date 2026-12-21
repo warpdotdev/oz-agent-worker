@@ -61,6 +61,10 @@ type Config struct {
 	// IdleOnComplete is passed to the oz CLI's --idle-on-complete flag for every task.
 	// Empty string means use the oz CLI default (45m). Use "0s" to disable idle.
 	IdleOnComplete string
+	// CredentialProxyURL, when non-empty, routes direct-backend task HTTP/HTTPS
+	// traffic through a per-execution loopback bridge to this self-hosted
+	// warp-credential-proxy instance with refreshed client JWTs and pinned CA trust.
+	CredentialProxyURL string
 	// SessionSharingServerURL, when non-empty, is forwarded to the oz CLI via --session-sharing-server-url.
 	SessionSharingServerURL string
 	CollectTaskLogs         bool
@@ -104,6 +108,7 @@ type Worker struct {
 	stopStandbyWatcher context.CancelFunc
 	standbyWatcherDone chan struct{}
 	capabilities       backendCapabilities
+	credentialProxyURL *url.URL
 	// heartbeatInterval is how often the worker pings the server. It defaults
 	// to HeartbeatInterval and is overridable in tests.
 	heartbeatInterval time.Duration
@@ -197,6 +202,14 @@ func New(ctx context.Context, config Config) (*Worker, error) {
 	if config.OneShot {
 		config.MaxConcurrentTasks = 1
 	}
+	credentialProxyURL, err := ValidateCredentialProxyURL(config.CredentialProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	if credentialProxyURL != nil && backendType != "direct" {
+		log.Warnf(ctx, "credential_proxy_url is currently only supported on the direct backend; ignoring for backend %q", backendType)
+		credentialProxyURL = nil
+	}
 
 	var backend Backend
 	switch config.BackendType {
@@ -240,17 +253,18 @@ func New(ctx context.Context, config Config) (*Worker, error) {
 	}
 
 	return &Worker{
-		config:            config,
-		ctx:               ctx,
-		outbound:          newOutboundQueue(256),
-		activeTasks:       make(map[taskExecution]activeTask),
-		standbys:          make(map[string]*standbyEntry),
-		oneShot:           newOneShotState(),
-		backend:           backend,
-		capabilities:      capabilities,
-		taskSemaphore:     taskSemaphore,
-		standbySemaphore:  standbySemaphore,
-		heartbeatInterval: HeartbeatInterval,
+		config:             config,
+		ctx:                ctx,
+		outbound:           newOutboundQueue(256),
+		activeTasks:        make(map[taskExecution]activeTask),
+		standbys:           make(map[string]*standbyEntry),
+		oneShot:            newOneShotState(),
+		backend:            backend,
+		capabilities:       capabilities,
+		credentialProxyURL: credentialProxyURL,
+		taskSemaphore:      taskSemaphore,
+		standbySemaphore:   standbySemaphore,
+		heartbeatInterval:  HeartbeatInterval,
 	}, nil
 }
 
@@ -1003,6 +1017,30 @@ func (w *Worker) executeTask(ctx context.Context, taskCancel context.CancelFunc,
 			}
 		}
 	}
+	if w.credentialProxyURL != nil {
+		if executionAPIKey := assignment.EnvVars[warpAPIKeyEnv]; executionAPIKey != "" && w.config.ServerRootURL != "" {
+			bridge, bridgeErr := startCredentialProxyBridge(backendCtx, credentialProxyBridgeConfig{
+				ServerRootURL:    w.config.ServerRootURL,
+				UpstreamProxyURL: w.credentialProxyURL,
+				ExecutionAPIKey:  executionAPIKey,
+			})
+			if bridgeErr != nil {
+				log.Errorf(ctx, "Failed to start credential proxy bridge for task %s: %v", taskID, bridgeErr)
+				result = metrics.TaskResultFailed
+				finishLogs()
+				if statusErr := w.sendTaskFailed(taskID, assignment.ExecutionID, fmt.Sprintf("Failed to start credential proxy bridge: %v", bridgeErr), metrics.TaskFailureReasonWorkspaceSetup, 0, nil); statusErr != nil {
+					log.Errorf(ctx, "Failed to send task failed message: %v", statusErr)
+				}
+				return
+			}
+			defer bridge.Close()
+			params.EnvVars = mergeEnvVars(params.EnvVars, bridge.EnvVars(params.EnvVars, w.config.ServerRootURL, w.config.SessionSharingServerURL))
+			log.Infof(ctx, "Started credential proxy bridge for task %s at %s -> %s", taskID, bridge.ProxyURL(), w.credentialProxyURL.String())
+		} else {
+			log.Warnf(ctx, "Skipping credential proxy bridge for task %s: missing %s or server root URL", taskID, warpAPIKeyEnv)
+		}
+	}
+
 	log.Infof(ctx, "Starting task execution: taskID=%s, title=%s", taskID, assignment.Task.Title)
 	metrics.AddTaskEvent(ctx, "task.started")
 

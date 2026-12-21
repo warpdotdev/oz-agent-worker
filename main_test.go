@@ -32,6 +32,8 @@ func resetCLIForTest() {
 	CLI.OneShot = false
 	CLI.CollectTaskLogs = nil
 	CLI.IdleOnComplete = ""
+	CLI.CredentialProxyURL = ""
+	CLI.SessionSharingServerURL = ""
 }
 
 func TestKubernetesRateLimitConfig(t *testing.T) {
@@ -109,6 +111,60 @@ func TestCollectTaskLogsConfig(t *testing.T) {
 			wc, err := mergeConfig(cfg)
 			if err != nil || wc.CollectTaskLogs != tc.want {
 				t.Fatalf("CollectTaskLogs = %t, want %t: %v", wc.CollectTaskLogs, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestCredentialProxyURLConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		yaml    string
+		env     string
+		args    []string
+		want    string
+		wantErr bool
+	}{
+		{name: "default empty", want: ""},
+		{name: "from YAML", yaml: "credential_proxy_url: http://127.0.0.1:3128\n", want: "http://127.0.0.1:3128"},
+		{name: "env overrides YAML", yaml: "credential_proxy_url: http://127.0.0.1:3128\n", env: "http://127.0.0.1:13128", want: "http://127.0.0.1:13128"},
+		{name: "CLI overrides env", env: "http://127.0.0.1:13128", args: []string{"--credential-proxy-url=https://proxy.internal:8443"}, want: "https://proxy.internal:8443"},
+		{name: "invalid URL rejected", args: []string{"--credential-proxy-url=ftp://bad:3128"}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetCLIForTest()
+			t.Cleanup(resetCLIForTest)
+			t.Setenv("WARP_API_KEY", "test-api-key")
+			t.Setenv("OZ_CREDENTIAL_PROXY_URL", tc.env)
+			if tc.env == "" {
+				if err := os.Unsetenv("OZ_CREDENTIAL_PROXY_URL"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			parser, err := kong.New(&CLI)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := parser.Parse(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte("worker_id: test-worker\n"+tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wc, err := mergeConfig(cfg)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %+v", wc)
+				}
+				return
+			}
+			if err != nil || wc.CredentialProxyURL != tc.want {
+				t.Fatalf("CredentialProxyURL = %q (err=%v), want %q", wc.CredentialProxyURL, err, tc.want)
 			}
 		})
 	}
