@@ -1,11 +1,9 @@
 package worker
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
@@ -22,21 +20,19 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/warpdotdev/oz-agent-worker/internal/log"
 )
 
 const (
 	credentialProxyClientTokenPath = "/internal/credential-proxy/client-token" // #nosec G101 -- URL path, not a credential.
 	credentialProxyCAPath          = "/_internal/ca"
+	credentialProxyBasicUsername   = "warp"
 
-	credentialProxyRequestTimeout      = 10 * time.Second
-	credentialProxyDialTimeout         = 15 * time.Second
-	credentialProxyRefreshLeeway       = 15 * time.Second
-	credentialProxyWatchInterval       = 250 * time.Millisecond
-	credentialProxyWatchTimeout        = 30 * time.Second
-	credentialProxyMaxResponseBytes    = 64 * 1024
-	credentialProxyShutdownGracePeriod = 2 * time.Second
+	credentialProxyRequestTimeout   = 10 * time.Second
+	credentialProxyDialTimeout      = 15 * time.Second
+	credentialProxyInitialRetryWait = 25 * time.Millisecond
+	credentialProxyMaxRetryWait     = 400 * time.Millisecond
+	credentialProxyRetryTimeout     = 5 * time.Second
+	credentialProxyMaxResponseBytes = 64 * 1024
 )
 
 var defaultSystemCABundlePaths = []string{
@@ -77,15 +73,14 @@ func ValidateCredentialProxyURL(raw string) (*url.URL, error) {
 	return parsed, nil
 }
 
-type credentialProxyBridgeConfig struct {
+type credentialProxyConfig struct {
 	ServerRootURL     string
 	UpstreamProxyURL  *url.URL
 	ExecutionAPIKey   string
 	SystemCABundlePEM []byte
 	HTTPClient        *http.Client
-	WatchInterval     time.Duration
-	WatchTimeout      time.Duration
-	Now               func() time.Time
+	InitialRetryWait  time.Duration
+	RetryTimeout      time.Duration
 }
 
 type credentialProxyClientTokenResponse struct {
@@ -94,47 +89,64 @@ type credentialProxyClientTokenResponse struct {
 	CAFingerprints []string  `json:"ca_fingerprints"`
 }
 
-// credentialProxyBridge runs a per-execution loopback HTTP/CONNECT proxy that
-// injects automatically refreshed Warp credential-proxy client JWTs and keeps
-// the task's pinned proxy CA bundle up to date.
-type credentialProxyBridge struct {
-	serverRootURL string
-	upstreamURL   *url.URL
-	apiKey        string
-	httpClient    *http.Client
-	directHTTP    *http.Transport
-	now           func() time.Time
+// credentialProxySetup holds the minted sandbox-lifetime client JWT and pinned
+// CA trust bundle files prepared for one execution.
+type credentialProxySetup struct {
+	Token             string
+	ProxyURLWithAuth  string
+	PinnedFingerprint string
 
-	listener       net.Listener
-	server         *http.Server
+	upstreamURL    *url.URL
 	caDir          string
 	combinedCAPath string
 	proxyCAPath    string
-	systemCAPEM    []byte
-
-	refreshMu sync.Mutex
-
-	mu                sync.Mutex
-	token             string
-	tokenExpiresAt    time.Time
-	fingerprints      []string
-	pinnedFingerprint string
-	activated         bool
-
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	closeOnce sync.Once
+	hasSystemCA    bool
+	cleanupOnce    sync.Once
 }
 
-func startCredentialProxyBridge(parentCtx context.Context, cfg credentialProxyBridgeConfig) (*credentialProxyBridge, error) {
+// prepareCredentialProxy mints a sandbox-lifetime client JWT from warp-server,
+// fetches and SHA-256-pins the self-hosted proxy's CA certificate against the
+// server-authorized ca_fingerprints, and writes CA trust files for the task.
+func prepareCredentialProxy(ctx context.Context, cfg credentialProxyConfig) (*credentialProxySetup, error) {
 	if cfg.UpstreamProxyURL == nil {
 		return nil, errors.New("credential proxy URL is required")
 	}
-	if strings.TrimSpace(cfg.ServerRootURL) == "" {
+	serverRootURL := strings.TrimRight(strings.TrimSpace(cfg.ServerRootURL), "/")
+	if serverRootURL == "" {
 		return nil, errors.New("server root URL is required for credential proxy")
 	}
 	if strings.TrimSpace(cfg.ExecutionAPIKey) == "" {
 		return nil, errors.New("execution API key is required for credential proxy")
+	}
+
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{
+			Timeout: credentialProxyRequestTimeout,
+			Transport: &http.Transport{
+				Proxy:                 nil,
+				DialContext:           (&net.Dialer{Timeout: credentialProxyDialTimeout}).DialContext,
+				TLSHandshakeTimeout:   credentialProxyRequestTimeout,
+				ResponseHeaderTimeout: credentialProxyRequestTimeout,
+			},
+		}
+	}
+
+	tokenResp, err := mintClientTokenWithRetry(ctx, httpClient, serverRootURL, cfg.ExecutionAPIKey, cfg.InitialRetryWait, cfg.RetryTimeout)
+	if err != nil {
+		return nil, err
+	}
+	if tokenResp.Token == "" || tokenResp.ExpiresAt.IsZero() {
+		return nil, errors.New("credential proxy client-token response missing token or expires_at")
+	}
+	fingerprints := normalizeFingerprints(tokenResp.CAFingerprints)
+	if len(fingerprints) == 0 {
+		return nil, errors.New("credential proxy client-token response missing ca_fingerprints")
+	}
+
+	caPEM, pinnedFP, err := fetchAndPinProxyCA(ctx, httpClient, cfg.UpstreamProxyURL, fingerprints)
+	if err != nil {
+		return nil, err
 	}
 
 	caDir, err := os.MkdirTemp("", "oz-credential-proxy-*")
@@ -151,257 +163,125 @@ func startCredentialProxyBridge(parentCtx context.Context, cfg credentialProxyBr
 		systemCAPEM = loadSystemCABundlePEM()
 	}
 
-	combinedCAPath := filepath.Join(caDir, "combined-ca.pem")
 	proxyCAPath := filepath.Join(caDir, "proxy-ca.pem")
-	if err := writeFileAtomic(combinedCAPath, systemCAPEM); err != nil {
+	if err := os.WriteFile(proxyCAPath, caPEM, 0o600); err != nil {
 		_ = os.RemoveAll(caDir)
-		return nil, fmt.Errorf("write initial CA bundle: %w", err)
-	}
-	if err := writeFileAtomic(proxyCAPath, nil); err != nil {
-		_ = os.RemoveAll(caDir)
-		return nil, fmt.Errorf("write initial proxy CA file: %w", err)
+		return nil, fmt.Errorf("write proxy CA file: %w", err)
 	}
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		_ = os.RemoveAll(caDir)
-		return nil, fmt.Errorf("listen on loopback for credential proxy bridge: %w", err)
-	}
-
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{
-			Timeout: credentialProxyRequestTimeout,
-			Transport: &http.Transport{
-				Proxy:                 nil,
-				DialContext:           (&net.Dialer{Timeout: credentialProxyDialTimeout}).DialContext,
-				TLSHandshakeTimeout:   credentialProxyRequestTimeout,
-				ResponseHeaderTimeout: credentialProxyRequestTimeout,
-			},
+	combinedCAPath := filepath.Join(caDir, "combined-ca.pem")
+	var combined bytes.Buffer
+	if len(systemCAPEM) > 0 {
+		combined.Write(systemCAPEM)
+		if !bytes.HasSuffix(systemCAPEM, []byte("\n")) {
+			combined.WriteByte('\n')
 		}
 	}
-	nowFn := cfg.Now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-	watchInterval := cfg.WatchInterval
-	if watchInterval <= 0 {
-		watchInterval = credentialProxyWatchInterval
-	}
-	watchTimeout := cfg.WatchTimeout
-	if watchTimeout <= 0 {
-		watchTimeout = credentialProxyWatchTimeout
+	combined.Write(caPEM)
+	if err := os.WriteFile(combinedCAPath, combined.Bytes(), 0o600); err != nil {
+		_ = os.RemoveAll(caDir)
+		return nil, fmt.Errorf("write combined CA bundle: %w", err)
 	}
 
-	bridgeCtx, cancel := context.WithCancel(parentCtx)
-	bridge := &credentialProxyBridge{
-		serverRootURL:  strings.TrimRight(cfg.ServerRootURL, "/"),
-		upstreamURL:    cfg.UpstreamProxyURL,
-		apiKey:         cfg.ExecutionAPIKey,
-		httpClient:     httpClient,
-		directHTTP:     &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: credentialProxyDialTimeout}).DialContext},
-		now:            nowFn,
-		listener:       listener,
-		caDir:          caDir,
-		combinedCAPath: combinedCAPath,
-		proxyCAPath:    proxyCAPath,
-		systemCAPEM:    append([]byte(nil), systemCAPEM...),
-		cancel:         cancel,
-	}
-	bridge.server = &http.Server{
-		Handler:           bridge,
-		ReadHeaderTimeout: 30 * time.Second,
-	}
+	authProxyURL := *cfg.UpstreamProxyURL
+	authProxyURL.User = url.UserPassword(credentialProxyBasicUsername, tokenResp.Token)
 
-	bridge.wg.Add(1)
-	go func() {
-		defer bridge.wg.Done()
-		if err := bridge.server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Warnf(bridgeCtx, "Credential proxy loopback bridge stopped unexpectedly: %v", err)
-		}
-	}()
-
-	// Attempt an upfront token + CA pin so executions already marked as requiring
-	// the proxy have the pinned CA on disk before the agent process starts.
-	initCtx, initCancel := context.WithTimeout(bridgeCtx, credentialProxyRequestTimeout)
-	_, proxied, initErr := bridge.ensureTokenAndCA(initCtx)
-	initCancel()
-	if initErr != nil {
-		log.Warnf(bridgeCtx, "Initial credential proxy client-token check failed: %v", initErr)
-	}
-	if !proxied {
-		// On self-hosted executions, warp-server sets credential_proxy_required
-		// when the agent calls GetTaskSecrets shortly after startup. Poll briefly
-		// so the pinned CA is on disk before the first tool command runs.
-		bridge.wg.Add(1)
-		go bridge.watchForActivation(bridgeCtx, watchInterval, watchTimeout)
-	}
-
-	return bridge, nil
-}
-
-func (b *credentialProxyBridge) watchForActivation(ctx context.Context, interval, timeout time.Duration) {
-	defer b.wg.Done()
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-deadline.C:
-			return
-		case <-ticker.C:
-			reqCtx, cancel := context.WithTimeout(ctx, credentialProxyRequestTimeout)
-			_, proxied, err := b.ensureTokenAndCA(reqCtx)
-			cancel()
-			if err == nil && proxied {
-				log.Infof(ctx, "Activated self-hosted credential proxy bridge and pinned CA certificate")
-				return
-			}
-		}
-	}
-}
-
-func (b *credentialProxyBridge) ProxyURL() string {
-	return "http://" + b.listener.Addr().String()
+	return &credentialProxySetup{
+		Token:             tokenResp.Token,
+		ProxyURLWithAuth:  authProxyURL.String(),
+		PinnedFingerprint: pinnedFP,
+		upstreamURL:       cfg.UpstreamProxyURL,
+		caDir:             caDir,
+		combinedCAPath:    combinedCAPath,
+		proxyCAPath:       proxyCAPath,
+		hasSystemCA:       len(systemCAPEM) > 0,
+	}, nil
 }
 
 // EnvVars returns the proxy and CA trust environment variables for the task,
 // merging NO_PROXY with existing entries and excluding Warp control-plane hosts.
-func (b *credentialProxyBridge) EnvVars(existingEnv []string, serverRootURL, sessionSharingURL string) []string {
-	proxyURL := b.ProxyURL()
-	noProxy := buildCredentialProxyNoProxy(existingEnv, serverRootURL, sessionSharingURL, b.upstreamURL.String())
+func (s *credentialProxySetup) EnvVars(existingEnv []string, serverRootURL, sessionSharingURL string) []string {
+	noProxy := buildCredentialProxyNoProxy(existingEnv, serverRootURL, sessionSharingURL, s.upstreamURL.String())
 
 	vars := []string{
-		"HTTP_PROXY=" + proxyURL,
-		"HTTPS_PROXY=" + proxyURL,
-		"http_proxy=" + proxyURL,
-		"https_proxy=" + proxyURL,
+		"HTTP_PROXY=" + s.ProxyURLWithAuth,
+		"HTTPS_PROXY=" + s.ProxyURLWithAuth,
+		"http_proxy=" + s.ProxyURLWithAuth,
+		"https_proxy=" + s.ProxyURLWithAuth,
 		"NO_PROXY=" + noProxy,
 		"no_proxy=" + noProxy,
-		"NODE_EXTRA_CA_CERTS=" + b.proxyCAPath,
+		"NODE_EXTRA_CA_CERTS=" + s.proxyCAPath,
 	}
-	// Only override system-replacing CA bundle vars when we have a combined bundle
-	// containing system roots (otherwise public HTTPS hosts would fail verification).
-	if len(b.systemCAPEM) > 0 {
+	if s.hasSystemCA {
 		vars = append(vars,
-			"SSL_CERT_FILE="+b.combinedCAPath,
-			"CURL_CA_BUNDLE="+b.combinedCAPath,
-			"REQUESTS_CA_BUNDLE="+b.combinedCAPath,
-			"GIT_SSL_CAINFO="+b.combinedCAPath,
-			"AWS_CA_BUNDLE="+b.combinedCAPath,
+			"SSL_CERT_FILE="+s.combinedCAPath,
+			"CURL_CA_BUNDLE="+s.combinedCAPath,
+			"REQUESTS_CA_BUNDLE="+s.combinedCAPath,
+			"GIT_SSL_CAINFO="+s.combinedCAPath,
+			"AWS_CA_BUNDLE="+s.combinedCAPath,
 		)
 	}
 	return vars
 }
 
-func (b *credentialProxyBridge) Close() {
-	b.closeOnce.Do(func() {
-		b.cancel()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), credentialProxyShutdownGracePeriod)
-		_ = b.server.Shutdown(shutdownCtx)
-		cancel()
-		b.directHTTP.CloseIdleConnections()
-		b.wg.Wait()
-		_ = os.RemoveAll(b.caDir)
+func (s *credentialProxySetup) Cleanup() {
+	s.cleanupOnce.Do(func() {
+		_ = os.RemoveAll(s.caDir)
 	})
 }
 
-func (b *credentialProxyBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodConnect {
-		b.handleConnect(w, r)
-		return
+// mintClientTokenWithRetry calls POST /internal/credential-proxy/client-token.
+// Because the worker starts executing immediately after sending task_claimed
+// while warp-server commits ClaimExecution and RequireSelfHostedCredentialProxy,
+// transient 401/503 responses are retried briefly until the claim settles.
+func mintClientTokenWithRetry(
+	ctx context.Context,
+	httpClient *http.Client,
+	serverRootURL, apiKey string,
+	initialWait, retryTimeout time.Duration,
+) (credentialProxyClientTokenResponse, error) {
+	if initialWait <= 0 {
+		initialWait = credentialProxyInitialRetryWait
 	}
-	b.handleHTTP(w, r)
+	if retryTimeout <= 0 {
+		retryTimeout = credentialProxyRetryTimeout
+	}
+	deadline := time.Now().Add(retryTimeout)
+	wait := initialWait
+
+	for {
+		parsed, status, err := mintClientToken(ctx, httpClient, serverRootURL, apiKey)
+		if err == nil && status == http.StatusOK {
+			return parsed, nil
+		}
+		retryable := err == nil && (status == http.StatusUnauthorized || status == http.StatusServiceUnavailable)
+		if !retryable || !time.Now().Before(deadline) {
+			if err != nil {
+				return credentialProxyClientTokenResponse{}, err
+			}
+			return credentialProxyClientTokenResponse{}, fmt.Errorf("credential proxy client-token returned HTTP %d", status)
+		}
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return credentialProxyClientTokenResponse{}, ctx.Err()
+		case <-timer.C:
+		}
+		wait = min(wait*2, credentialProxyMaxRetryWait)
+	}
 }
 
-func (b *credentialProxyBridge) ensureTokenAndCA(ctx context.Context) (string, bool, error) {
-	now := b.now()
-	b.mu.Lock()
-	if b.token != "" &&
-		now.Add(credentialProxyRefreshLeeway).Before(b.tokenExpiresAt) &&
-		b.pinnedFingerprint != "" &&
-		slices.Contains(b.fingerprints, b.pinnedFingerprint) {
-		tok := b.token
-		b.mu.Unlock()
-		return tok, true, nil
-	}
-	b.mu.Unlock()
-
-	b.refreshMu.Lock()
-	defer b.refreshMu.Unlock()
-
-	// Re-check under refreshMu in case another goroutine already refreshed.
-	now = b.now()
-	b.mu.Lock()
-	if b.token != "" &&
-		now.Add(credentialProxyRefreshLeeway).Before(b.tokenExpiresAt) &&
-		b.pinnedFingerprint != "" &&
-		slices.Contains(b.fingerprints, b.pinnedFingerprint) {
-		tok := b.token
-		b.mu.Unlock()
-		return tok, true, nil
-	}
-	wasActivated := b.activated
-	currentPinned := b.pinnedFingerprint
-	b.mu.Unlock()
-
-	resp, status, err := b.mintClientToken(ctx)
-	if err != nil {
-		return "", wasActivated, err
-	}
-	if status == http.StatusForbidden || status == http.StatusNotFound {
-		if wasActivated {
-			return "", true, fmt.Errorf("credential proxy client-token rejected with HTTP %d after activation", status)
-		}
-		return "", false, nil
-	}
-	if status != http.StatusOK {
-		return "", wasActivated, fmt.Errorf("credential proxy client-token returned HTTP %d", status)
-	}
-	if resp.Token == "" || resp.ExpiresAt.IsZero() {
-		return "", true, errors.New("credential proxy client-token response missing token or expires_at")
-	}
-	fingerprints := normalizeFingerprints(resp.CAFingerprints)
-	if len(fingerprints) == 0 {
-		return "", true, errors.New("credential proxy client-token response missing ca_fingerprints")
-	}
-
-	pinned := currentPinned
-	if pinned == "" || !slices.Contains(fingerprints, pinned) {
-		caPEM, fp, err := b.fetchAndPinCA(ctx, fingerprints)
-		if err != nil {
-			return "", true, err
-		}
-		if err := b.writePinnedCABundles(caPEM); err != nil {
-			return "", true, err
-		}
-		pinned = fp
-	}
-
-	b.mu.Lock()
-	b.token = resp.Token
-	b.tokenExpiresAt = resp.ExpiresAt
-	b.fingerprints = fingerprints
-	b.pinnedFingerprint = pinned
-	b.activated = true
-	b.mu.Unlock()
-
-	return resp.Token, true, nil
-}
-
-func (b *credentialProxyBridge) mintClientToken(ctx context.Context) (credentialProxyClientTokenResponse, int, error) {
-	endpoint := b.serverRootURL + credentialProxyClientTokenPath
+func mintClientToken(ctx context.Context, httpClient *http.Client, serverRootURL, apiKey string) (credentialProxyClientTokenResponse, int, error) {
+	endpoint := serverRootURL + credentialProxyClientTokenPath
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, http.NoBody)
 	if err != nil {
 		return credentialProxyClientTokenResponse{}, 0, fmt.Errorf("build client-token request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+b.apiKey)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 
-	resp, err := b.httpClient.Do(req) // #nosec G107 -- URL is validated worker ServerRootURL with fixed path.
+	resp, err := httpClient.Do(req) // #nosec G107 -- URL is validated worker ServerRootURL with fixed path.
 	if err != nil {
 		return credentialProxyClientTokenResponse{}, 0, fmt.Errorf("request client-token: %w", err)
 	}
@@ -418,13 +298,13 @@ func (b *credentialProxyBridge) mintClientToken(ctx context.Context) (credential
 	return parsed, resp.StatusCode, nil
 }
 
-func (b *credentialProxyBridge) fetchAndPinCA(ctx context.Context, allowedFingerprints []string) ([]byte, string, error) {
-	endpoint := b.upstreamURL.String() + credentialProxyCAPath
+func fetchAndPinProxyCA(ctx context.Context, httpClient *http.Client, upstreamURL *url.URL, allowedFingerprints []string) ([]byte, string, error) {
+	endpoint := upstreamURL.String() + credentialProxyCAPath
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
 		return nil, "", fmt.Errorf("build CA fetch request: %w", err)
 	}
-	resp, err := b.httpClient.Do(req) // #nosec G107 -- URL is validated operator credential_proxy_url with fixed path.
+	resp, err := httpClient.Do(req) // #nosec G107 -- URL is validated operator credential_proxy_url with fixed path.
 	if err != nil {
 		return nil, "", fmt.Errorf("fetch credential proxy CA: %w", err)
 	}
@@ -449,203 +329,7 @@ func (b *credentialProxyBridge) fetchAndPinCA(ctx context.Context, allowedFinger
 	if !slices.Contains(allowedFingerprints, fp) {
 		return nil, "", fmt.Errorf("credential proxy CA fingerprint %s does not match server-authorized ca_fingerprints", fp)
 	}
-	canonicalPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: block.Bytes})
-	return canonicalPEM, fp, nil
-}
-
-func (b *credentialProxyBridge) writePinnedCABundles(proxyCAPEM []byte) error {
-	if err := writeFileAtomic(b.proxyCAPath, proxyCAPEM); err != nil {
-		return fmt.Errorf("write proxy CA file: %w", err)
-	}
-	var combined bytes.Buffer
-	if len(b.systemCAPEM) > 0 {
-		combined.Write(b.systemCAPEM)
-		if !bytes.HasSuffix(b.systemCAPEM, []byte("\n")) {
-			combined.WriteByte('\n')
-		}
-	}
-	combined.Write(proxyCAPEM)
-	if err := writeFileAtomic(b.combinedCAPath, combined.Bytes()); err != nil {
-		return fmt.Errorf("write combined CA bundle: %w", err)
-	}
-	return nil
-}
-
-func (b *credentialProxyBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
-	if r.Host == "" || strings.ContainsAny(r.Host, "\r\n \t") {
-		http.Error(w, "invalid CONNECT authority", http.StatusBadRequest)
-		return
-	}
-	token, proxied, err := b.ensureTokenAndCA(r.Context())
-	if err != nil {
-		log.Warnf(r.Context(), "Credential proxy CONNECT preparation failed: %v", err)
-		http.Error(w, "credential proxy unavailable", http.StatusBadGateway)
-		return
-	}
-
-	var (
-		upstreamConn net.Conn
-		upstreamBuf  *bufio.Reader
-	)
-	if !proxied {
-		upstreamConn, err = (&net.Dialer{Timeout: credentialProxyDialTimeout}).DialContext(r.Context(), "tcp", r.Host)
-		if err != nil {
-			http.Error(w, "upstream dial failed", http.StatusBadGateway)
-			return
-		}
-	} else {
-		upstreamConn, err = b.dialUpstreamProxy(r.Context())
-		if err != nil {
-			log.Warnf(r.Context(), "Failed to dial credential proxy: %v", err)
-			http.Error(w, "credential proxy unreachable", http.StatusBadGateway)
-			return
-		}
-		connectReq := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Bearer %s\r\n\r\n", r.Host, r.Host, token)
-		if _, err := io.WriteString(upstreamConn, connectReq); err != nil {
-			_ = upstreamConn.Close()
-			http.Error(w, "credential proxy handshake failed", http.StatusBadGateway)
-			return
-		}
-		upstreamBuf = bufio.NewReader(upstreamConn)
-		resp, err := http.ReadResponse(upstreamBuf, &http.Request{Method: http.MethodConnect})
-		if err != nil {
-			_ = upstreamConn.Close()
-			http.Error(w, "credential proxy handshake failed", http.StatusBadGateway)
-			return
-		}
-		if resp.StatusCode != http.StatusOK {
-			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			_ = upstreamConn.Close()
-			http.Error(w, strings.TrimSpace(string(errBody)), resp.StatusCode)
-			return
-		}
-		_ = resp.Body.Close()
-	}
-
-	clientConn, clientRW, err := http.NewResponseController(w).Hijack()
-	if err != nil {
-		_ = upstreamConn.Close()
-		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
-		return
-	}
-	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
-		_ = clientConn.Close()
-		_ = upstreamConn.Close()
-		return
-	}
-
-	var clientReader io.Reader = clientConn
-	if clientRW != nil && clientRW.Reader.Buffered() > 0 {
-		clientReader = clientRW.Reader
-	}
-	var upstreamReader io.Reader = upstreamConn
-	if upstreamBuf != nil && upstreamBuf.Buffered() > 0 {
-		upstreamReader = upstreamBuf
-	}
-	relayBidirectional(clientConn, clientReader, upstreamConn, upstreamReader)
-}
-
-func (b *credentialProxyBridge) handleHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL == nil || !r.URL.IsAbs() {
-		http.Error(w, "proxy requires absolute request URL", http.StatusBadRequest)
-		return
-	}
-	token, proxied, err := b.ensureTokenAndCA(r.Context())
-	if err != nil {
-		log.Warnf(r.Context(), "Credential proxy HTTP preparation failed: %v", err)
-		http.Error(w, "credential proxy unavailable", http.StatusBadGateway)
-		return
-	}
-
-	outReq := r.Clone(r.Context())
-	outReq.RequestURI = ""
-	outReq.Header.Del("Proxy-Connection")
-	outReq.Header.Del("Proxy-Authorization")
-
-	var resp *http.Response
-	if proxied {
-		outReq.Header.Set("Proxy-Authorization", "Bearer "+token)
-		transport := &http.Transport{
-			Proxy:                 http.ProxyURL(b.upstreamURL),
-			DialContext:           (&net.Dialer{Timeout: credentialProxyDialTimeout}).DialContext,
-			DisableKeepAlives:     true,
-			TLSHandshakeTimeout:   credentialProxyRequestTimeout,
-			ResponseHeaderTimeout: credentialProxyRequestTimeout,
-		}
-		defer transport.CloseIdleConnections()
-		resp, err = transport.RoundTrip(outReq)
-	} else {
-		resp, err = b.directHTTP.RoundTrip(outReq)
-	}
-	if err != nil {
-		http.Error(w, "proxy request failed", http.StatusBadGateway)
-		return
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	copyResponseHeaders(w.Header(), resp.Header)
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
-}
-
-func (b *credentialProxyBridge) dialUpstreamProxy(ctx context.Context) (net.Conn, error) {
-	host := b.upstreamURL.Host
-	if _, _, err := net.SplitHostPort(host); err != nil {
-		if b.upstreamURL.Scheme == "https" {
-			host = net.JoinHostPort(host, "443")
-		} else {
-			host = net.JoinHostPort(host, "80")
-		}
-	}
-	dialer := &net.Dialer{Timeout: credentialProxyDialTimeout}
-	if b.upstreamURL.Scheme == "https" {
-		tlsDialer := &tls.Dialer{
-			NetDialer: dialer,
-			Config:    &tls.Config{ServerName: b.upstreamURL.Hostname(), MinVersion: tls.VersionTLS12},
-		}
-		return tlsDialer.DialContext(ctx, "tcp", host)
-	}
-	return dialer.DialContext(ctx, "tcp", host)
-}
-
-func relayBidirectional(a net.Conn, aReader io.Reader, b net.Conn, bReader io.Reader) {
-	defer func() { _ = a.Close() }()
-	defer func() { _ = b.Close() }()
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(b, aReader)
-		closeWrite(b)
-	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(a, bReader)
-		closeWrite(a)
-	}()
-	wg.Wait()
-}
-
-func closeWrite(conn net.Conn) {
-	type halfCloser interface {
-		CloseWrite() error
-	}
-	if hc, ok := conn.(halfCloser); ok {
-		_ = hc.CloseWrite()
-	}
-}
-
-func copyResponseHeaders(dst, src http.Header) {
-	for k, values := range src {
-		if strings.EqualFold(k, "Proxy-Connection") || strings.EqualFold(k, "Proxy-Authenticate") {
-			continue
-		}
-		for _, v := range values {
-			dst.Add(k, v)
-		}
-	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: block.Bytes}), fp, nil
 }
 
 func normalizeFingerprints(raw []string) []string {
@@ -673,37 +357,6 @@ func loadSystemCABundlePEM() []byte {
 			return data
 		}
 	}
-	return nil
-}
-
-func writeFileAtomic(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".ca-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
 	return nil
 }
 

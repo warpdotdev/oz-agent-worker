@@ -61,9 +61,8 @@ type Config struct {
 	// IdleOnComplete is passed to the oz CLI's --idle-on-complete flag for every task.
 	// Empty string means use the oz CLI default (45m). Use "0s" to disable idle.
 	IdleOnComplete string
-	// CredentialProxyURL, when non-empty, routes direct-backend task HTTP/HTTPS
-	// traffic through a per-execution loopback bridge to this self-hosted
-	// warp-credential-proxy instance with refreshed client JWTs and pinned CA trust.
+	// CredentialProxyURL, when non-empty, points to the self-hosted
+	// warp-credential-proxy instance used for tasks that require proxied secrets.
 	CredentialProxyURL string
 	// SessionSharingServerURL, when non-empty, is forwarded to the oz CLI via --session-sharing-server-url.
 	SessionSharingServerURL string
@@ -1017,28 +1016,39 @@ func (w *Worker) executeTask(ctx context.Context, taskCancel context.CancelFunc,
 			}
 		}
 	}
-	if w.credentialProxyURL != nil {
-		if executionAPIKey := assignment.EnvVars[warpAPIKeyEnv]; executionAPIKey != "" && w.config.ServerRootURL != "" {
-			bridge, bridgeErr := startCredentialProxyBridge(backendCtx, credentialProxyBridgeConfig{
-				ServerRootURL:    w.config.ServerRootURL,
-				UpstreamProxyURL: w.credentialProxyURL,
-				ExecutionAPIKey:  executionAPIKey,
-			})
-			if bridgeErr != nil {
-				log.Errorf(ctx, "Failed to start credential proxy bridge for task %s: %v", taskID, bridgeErr)
-				result = metrics.TaskResultFailed
-				finishLogs()
-				if statusErr := w.sendTaskFailed(taskID, assignment.ExecutionID, fmt.Sprintf("Failed to start credential proxy bridge: %v", bridgeErr), metrics.TaskFailureReasonWorkspaceSetup, 0, nil); statusErr != nil {
-					log.Errorf(ctx, "Failed to send task failed message: %v", statusErr)
-				}
-				return
+	if assignment.CredentialProxyRequired {
+		if w.credentialProxyURL == nil {
+			err := errors.New("task requires a self-hosted credential proxy, but credential_proxy_url is not configured on this worker")
+			log.Errorf(ctx, "Credential proxy setup failed for task %s: %v", taskID, err)
+			result = metrics.TaskResultFailed
+			finishLogs()
+			if statusErr := w.sendTaskFailed(taskID, assignment.ExecutionID, err.Error(), metrics.TaskFailureReasonWorkspaceSetup, 0, nil); statusErr != nil {
+				log.Errorf(ctx, "Failed to send task failed message: %v", statusErr)
 			}
-			defer bridge.Close()
-			params.EnvVars = mergeEnvVars(params.EnvVars, bridge.EnvVars(params.EnvVars, w.config.ServerRootURL, w.config.SessionSharingServerURL))
-			log.Infof(ctx, "Started credential proxy bridge for task %s at %s -> %s", taskID, bridge.ProxyURL(), w.credentialProxyURL.String())
-		} else {
-			log.Warnf(ctx, "Skipping credential proxy bridge for task %s: missing %s or server root URL", taskID, warpAPIKeyEnv)
+			return
 		}
+		executionAPIKey := assignment.EnvVars[warpAPIKeyEnv]
+		setup, setupErr := prepareCredentialProxy(backendCtx, credentialProxyConfig{
+			ServerRootURL:    w.config.ServerRootURL,
+			UpstreamProxyURL: w.credentialProxyURL,
+			ExecutionAPIKey:  executionAPIKey,
+		})
+		if setupErr != nil {
+			log.Errorf(ctx, "Failed to prepare credential proxy for task %s: %v", taskID, setupErr)
+			result = metrics.TaskResultFailed
+			finishLogs()
+			if statusErr := w.sendTaskFailed(taskID, assignment.ExecutionID, fmt.Sprintf("Failed to prepare credential proxy: %v", setupErr), metrics.TaskFailureReasonWorkspaceSetup, 0, nil); statusErr != nil {
+				log.Errorf(ctx, "Failed to send task failed message: %v", statusErr)
+			}
+			return
+		}
+		defer setup.Cleanup()
+		params.Logs.AddEnv(map[string]string{
+			"WARP_CREDENTIAL_PROXY_CLIENT_TOKEN": setup.Token,
+			"WARP_CREDENTIAL_PROXY_AUTH_URL":     setup.ProxyURLWithAuth,
+		})
+		params.EnvVars = mergeEnvVars(params.EnvVars, setup.EnvVars(params.EnvVars, w.config.ServerRootURL, w.config.SessionSharingServerURL))
+		log.Infof(ctx, "Configured self-hosted credential proxy for task %s -> %s (pinned CA %s)", taskID, w.credentialProxyURL.String(), setup.PinnedFingerprint[:12])
 	}
 
 	log.Infof(ctx, "Starting task execution: taskID=%s, title=%s", taskID, assignment.Task.Title)

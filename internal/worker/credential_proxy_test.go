@@ -10,18 +10,17 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"io"
 	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -122,24 +121,12 @@ func TestValidateCredentialProxyURL(t *testing.T) {
 	}
 }
 
-func TestCredentialProxyBridge_ConnectForwardsJWTAndRefreshes(t *testing.T) {
+func TestPrepareCredentialProxy_MintsSandboxJWTAndPinsCA(t *testing.T) {
 	caCert, caKey, caPEM, caFP := generateTestCA(t, "test-proxy-ca")
-	sysCert, _, sysPEM, _ := generateTestCA(t, "test-system-root")
-	_ = sysCert
+	_, _, sysPEM, _ := generateTestCA(t, "test-system-root")
 
-	var (
-		mu             sync.Mutex
-		nowTime        = time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)
-		tokenSeq       int
-		seenProxyAuths []string
-	)
-	getNow := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return nowTime
-	}
-
-	// Fake warp-server serving /internal/credential-proxy/client-token.
+	// Return 401 on the first attempt to exercise the claim-commit retry path.
+	var attempts atomic.Int32
 	warpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != credentialProxyClientTokenPath {
 			http.NotFound(w, r)
@@ -149,21 +136,20 @@ func TestCredentialProxyBridge_ConnectForwardsJWTAndRefreshes(t *testing.T) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		mu.Lock()
-		tokenSeq++
-		tok := "jwt-token-" + string(rune('0'+tokenSeq))
-		exp := nowTime.Add(60 * time.Second)
-		mu.Unlock()
+		if attempts.Add(1) == 1 {
+			http.Error(w, "claim still committing", http.StatusUnauthorized)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(credentialProxyClientTokenResponse{
-			Token:          tok,
-			ExpiresAt:      exp,
+			Token:          "eyJhbGciOiJSUzI1NiJ9.sandbox-lifetime.sig",
+			ExpiresAt:      time.Now().Add(24 * time.Hour),
 			CAFingerprints: []string{caFP},
 		})
 	}))
 	defer warpServer.Close()
 
-	// Fake warp-credential-proxy serving /_internal/ca and MITM'ing CONNECT for allowed.example:443.
+	// Fake warp-credential-proxy accepting Basic auth (password = JWT) on CONNECT.
 	upstreamProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == credentialProxyCAPath {
 			w.Header().Set("Content-Type", "application/x-pem-file")
@@ -174,15 +160,12 @@ func TestCredentialProxyBridge_ConnectForwardsJWTAndRefreshes(t *testing.T) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		auth := r.Header.Get("Proxy-Authorization")
-		if !strings.HasPrefix(auth, "Bearer jwt-token-") {
+		encoded := strings.TrimPrefix(r.Header.Get("Proxy-Authorization"), "Basic ")
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil || string(decoded) != "warp:eyJhbGciOiJSUzI1NiJ9.sandbox-lifetime.sig" {
 			http.Error(w, "proxy auth required", http.StatusProxyAuthRequired)
 			return
 		}
-		mu.Lock()
-		seenProxyAuths = append(seenProxyAuths, auth)
-		mu.Unlock()
-
 		conn, _, err := http.NewResponseController(w).Hijack()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -211,20 +194,30 @@ func TestCredentialProxyBridge_ConnectForwardsJWTAndRefreshes(t *testing.T) {
 		t.Fatalf("parse upstream proxy URL: %v", err)
 	}
 
-	bridge, err := startCredentialProxyBridge(context.Background(), credentialProxyBridgeConfig{
+	setup, err := prepareCredentialProxy(context.Background(), credentialProxyConfig{
 		ServerRootURL:     warpServer.URL,
 		UpstreamProxyURL:  upstreamURL,
 		ExecutionAPIKey:   "wk-exec-secret-key",
 		SystemCABundlePEM: sysPEM,
-		Now:               getNow,
+		InitialRetryWait:  5 * time.Millisecond,
+		RetryTimeout:      time.Second,
 	})
 	if err != nil {
-		t.Fatalf("startCredentialProxyBridge: %v", err)
+		t.Fatalf("prepareCredentialProxy: %v", err)
 	}
-	defer bridge.Close()
+	caDir := setup.caDir
+	defer setup.Cleanup()
 
-	// Verify combined CA bundle includes both system root and pinned proxy CA.
-	combinedBytes, err := os.ReadFile(bridge.combinedCAPath)
+	if attempts.Load() != 2 {
+		t.Fatalf("client-token attempts = %d, want 2", attempts.Load())
+	}
+	if setup.PinnedFingerprint != caFP {
+		t.Fatalf("PinnedFingerprint = %q, want %q", setup.PinnedFingerprint, caFP)
+	}
+
+	// Standard Go HTTP client using ProxyURLWithAuth + combined-ca.pem connects directly
+	// to warp-credential-proxy with Basic auth and validates the MITM leaf cert.
+	combinedBytes, err := os.ReadFile(setup.combinedCAPath)
 	if err != nil {
 		t.Fatalf("read combined CA bundle: %v", err)
 	}
@@ -232,51 +225,33 @@ func TestCredentialProxyBridge_ConnectForwardsJWTAndRefreshes(t *testing.T) {
 	if !pool.AppendCertsFromPEM(combinedBytes) {
 		t.Fatal("failed to load combined CA bundle")
 	}
-
-	bridgeURL, err := url.Parse(bridge.ProxyURL())
+	proxyURL, err := url.Parse(setup.ProxyURLWithAuth)
 	if err != nil {
-		t.Fatalf("parse bridge URL: %v", err)
+		t.Fatalf("parse ProxyURLWithAuth: %v", err)
 	}
-	doRequest := func() string {
-		t.Helper()
-		client := &http.Client{
-			Transport: &http.Transport{
-				Proxy:             http.ProxyURL(bridgeURL),
-				TLSClientConfig:   &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
-				DisableKeepAlives: true,
-			},
-		}
-		resp, err := client.Get("https://allowed.example/bearer")
-		if err != nil {
-			t.Fatalf("proxied HTTPS GET failed: %v", err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		body, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("status = %d, body = %s", resp.StatusCode, string(body))
-		}
-		return string(body)
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+		},
+	}
+	resp, err := client.Get("https://allowed.example/bearer")
+	if err != nil {
+		t.Fatalf("direct proxied HTTPS GET failed: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(body) != "injected-value" {
+		t.Fatalf("status=%d body=%q, want 200 injected-value", resp.StatusCode, string(body))
 	}
 
-	if got := doRequest(); got != "injected-value" {
-		t.Fatalf("first response = %q, want %q", got, "injected-value")
-	}
-	// Advance clock past refresh leeway (60s - 15s = 45s) and verify a fresh JWT is minted.
-	mu.Lock()
-	nowTime = nowTime.Add(50 * time.Second)
-	mu.Unlock()
-	if got := doRequest(); got != "injected-value" {
-		t.Fatalf("second response = %q, want %q", got, "injected-value")
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if len(seenProxyAuths) != 2 || seenProxyAuths[0] != "Bearer jwt-token-1" || seenProxyAuths[1] != "Bearer jwt-token-2" {
-		t.Fatalf("seen Proxy-Authorization headers = %v, want [Bearer jwt-token-1, Bearer jwt-token-2]", seenProxyAuths)
+	setup.Cleanup()
+	if _, err := os.Stat(caDir); !os.IsNotExist(err) {
+		t.Fatalf("expected CA dir %s to be removed on Cleanup, stat err=%v", caDir, err)
 	}
 }
 
-func TestCredentialProxyBridge_RejectsMismatchedCAFingerprint(t *testing.T) {
+func TestPrepareCredentialProxy_RejectsMismatchedCAFingerprint(t *testing.T) {
 	_, _, wrongCAPEM, _ := generateTestCA(t, "rogue-proxy-ca")
 	_, _, _, expectedFP := generateTestCA(t, "real-proxy-ca")
 
@@ -284,152 +259,57 @@ func TestCredentialProxyBridge_RejectsMismatchedCAFingerprint(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(credentialProxyClientTokenResponse{
 			Token:          "jwt-token-1",
-			ExpiresAt:      time.Now().Add(time.Minute),
+			ExpiresAt:      time.Now().Add(time.Hour),
 			CAFingerprints: []string{expectedFP},
 		})
 	}))
 	defer warpServer.Close()
 
-	var connectCalls atomic.Int32
 	upstreamProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == credentialProxyCAPath {
 			_, _ = w.Write(wrongCAPEM)
 			return
 		}
-		connectCalls.Add(1)
-		http.Error(w, "should never be reached", http.StatusTeapot)
+		http.NotFound(w, r)
 	}))
 	defer upstreamProxy.Close()
 
 	upstreamURL, _ := ValidateCredentialProxyURL(upstreamProxy.URL)
-	bridge, err := startCredentialProxyBridge(context.Background(), credentialProxyBridgeConfig{
+	setup, err := prepareCredentialProxy(context.Background(), credentialProxyConfig{
 		ServerRootURL:    warpServer.URL,
 		UpstreamProxyURL: upstreamURL,
 		ExecutionAPIKey:  "wk-exec-key",
-		WatchInterval:    20 * time.Millisecond,
-		WatchTimeout:     60 * time.Millisecond,
+		InitialRetryWait: 5 * time.Millisecond,
+		RetryTimeout:     50 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("startCredentialProxyBridge: %v", err)
+	if err == nil {
+		setup.Cleanup()
+		t.Fatal("expected CA fingerprint mismatch error, got nil")
 	}
-	defer bridge.Close()
-
-	// Proxy CA file must remain empty because the rogue CA failed fingerprint pinning.
-	proxyCABytes, err := os.ReadFile(bridge.proxyCAPath)
-	if err != nil {
-		t.Fatalf("read proxy CA path: %v", err)
-	}
-	if len(proxyCABytes) != 0 {
-		t.Fatalf("expected unpinned rogue CA not to be written, got %d bytes", len(proxyCABytes))
-	}
-
-	// CONNECT must fail closed without dialing upstream proxy.
-	conn, err := net.Dial("tcp", bridge.listener.Addr().String())
-	if err != nil {
-		t.Fatalf("dial bridge: %v", err)
-	}
-	defer func() { _ = conn.Close() }()
-	_, _ = io.WriteString(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
-	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
-	if err != nil {
-		t.Fatalf("read CONNECT response: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("CONNECT status = %d, want 502", resp.StatusCode)
-	}
-	if connectCalls.Load() != 0 {
-		t.Fatalf("upstream proxy received %d CONNECT calls despite CA mismatch, want 0", connectCalls.Load())
+	if !strings.Contains(err.Error(), "does not match server-authorized ca_fingerprints") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
-func TestCredentialProxyBridge_DelayedActivationAndNonProxiedPassthrough(t *testing.T) {
-	_, _, caPEM, caFP := generateTestCA(t, "delayed-proxy-ca")
-
-	var ready atomic.Bool
+func TestPrepareCredentialProxy_FailsOnMissingFingerprints(t *testing.T) {
 	warpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !ready.Load() {
-			http.Error(w, "not proxy-required yet", http.StatusForbidden)
-			return
-		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(credentialProxyClientTokenResponse{
-			Token:          "jwt-after-get-task-secrets",
-			ExpiresAt:      time.Now().Add(time.Minute),
-			CAFingerprints: []string{caFP},
+			Token:     "jwt-token-1",
+			ExpiresAt: time.Now().Add(time.Hour),
 		})
 	}))
 	defer warpServer.Close()
 
-	// Plain target server for verifying non-proxied direct tunneling when client-token returns 403.
-	directTarget, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen direct target: %v", err)
-	}
-	defer func() { _ = directTarget.Close() }()
-	go func() {
-		conn, err := directTarget.Accept()
-		if err != nil {
-			return
-		}
-		defer func() { _ = conn.Close() }()
-		_, _ = io.WriteString(conn, "direct-ok")
-	}()
-
-	upstreamProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == credentialProxyCAPath {
-			_, _ = w.Write(caPEM)
-			return
-		}
-		http.Error(w, "unexpected", http.StatusInternalServerError)
-	}))
-	defer upstreamProxy.Close()
-
-	upstreamURL, _ := ValidateCredentialProxyURL(upstreamProxy.URL)
-	bridge, err := startCredentialProxyBridge(context.Background(), credentialProxyBridgeConfig{
+	upstreamURL, _ := ValidateCredentialProxyURL("http://127.0.0.1:3128")
+	_, err := prepareCredentialProxy(context.Background(), credentialProxyConfig{
 		ServerRootURL:    warpServer.URL,
 		UpstreamProxyURL: upstreamURL,
 		ExecutionAPIKey:  "wk-exec-key",
-		WatchInterval:    20 * time.Millisecond,
-		WatchTimeout:     2 * time.Second,
 	})
-	if err != nil {
-		t.Fatalf("startCredentialProxyBridge: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "missing ca_fingerprints") {
+		t.Fatalf("err = %v, want missing ca_fingerprints", err)
 	}
-	defer bridge.Close()
-
-	// While server returns 403 (non-proxied execution), CONNECT tunnels directly.
-	conn, err := net.Dial("tcp", bridge.listener.Addr().String())
-	if err != nil {
-		t.Fatalf("dial bridge: %v", err)
-	}
-	_, _ = io.WriteString(conn, "CONNECT "+directTarget.Addr().String()+" HTTP/1.1\r\nHost: "+directTarget.Addr().String()+"\r\n\r\n")
-	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
-	if err != nil {
-		t.Fatalf("read direct CONNECT response: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("direct CONNECT status = %d, want 200", resp.StatusCode)
-	}
-	data, _ := io.ReadAll(br)
-	_ = conn.Close()
-	if string(data) != "direct-ok" {
-		t.Fatalf("direct tunnel body = %q, want %q", string(data), "direct-ok")
-	}
-
-	// Simulate GetTaskSecrets enabling credential proxy for the execution; background watcher should pin the CA.
-	ready.Store(true)
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		got, err := os.ReadFile(bridge.proxyCAPath)
-		if err == nil && len(got) > 0 {
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	t.Fatal("timed out waiting for background watcher to pin proxy CA after activation")
 }
 
 func TestBuildCredentialProxyNoProxy(t *testing.T) {
