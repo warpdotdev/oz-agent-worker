@@ -369,7 +369,20 @@ func (o *TaskOwner) IsTeamOwned() bool {
 
 // InferenceProviders carries per-provider inference configuration.
 type InferenceProviders struct {
-	Aws *AwsInferenceProvider `json:"aws,omitempty"`
+	Aws    *AwsInferenceProvider    `json:"aws,omitempty"`
+	Vertex *VertexInferenceProvider `json:"vertex,omitempty"`
+}
+
+// VertexInferenceProvider mirrors warp-server's snapshot-local representation of
+// Google Cloud Vertex AI Workload Identity Federation settings for third-party
+// harnesses.
+type VertexInferenceProvider struct {
+	ProjectID           string `json:"project_id,omitempty"`
+	Location            string `json:"location,omitempty"`
+	ProjectNumber       string `json:"project_number,omitempty"`
+	PoolID              string `json:"pool_id,omitempty"`
+	ProviderID          string `json:"provider_id,omitempty"`
+	ServiceAccountEmail string `json:"service_account_email,omitempty"`
 }
 
 // AwsInferenceProvider mirrors warp-server's snapshot-local representation of
