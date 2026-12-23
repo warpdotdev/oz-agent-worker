@@ -126,9 +126,12 @@ func TestCredentialProxyURLConfig(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "default empty", want: ""},
-		{name: "from YAML", yaml: "credential_proxy_url: http://127.0.0.1:3128\n", want: "http://127.0.0.1:3128"},
-		{name: "env overrides YAML", yaml: "credential_proxy_url: http://127.0.0.1:3128\n", env: "http://127.0.0.1:13128", want: "http://127.0.0.1:13128"},
-		{name: "CLI overrides env", env: "http://127.0.0.1:13128", args: []string{"--credential-proxy-url=https://proxy.internal:8443"}, want: "https://proxy.internal:8443"},
+		{name: "from YAML", yaml: "credential_proxy_url: http://proxy.internal:3128\n", want: "http://proxy.internal:3128"},
+		{name: "env overrides YAML", yaml: "credential_proxy_url: http://proxy.internal:3128\n", env: "http://proxy.internal:13128", want: "http://proxy.internal:13128"},
+		{name: "CLI overrides env", env: "http://proxy.internal:13128", args: []string{"--credential-proxy-url=https://proxy.internal:8443"}, want: "https://proxy.internal:8443"},
+		{name: "loopback allowed on direct", yaml: "credential_proxy_url: http://127.0.0.1:3128\nbackend:\n  direct: {}\n", want: "http://127.0.0.1:3128"},
+		{name: "loopback rejected on docker", yaml: "credential_proxy_url: http://127.0.0.1:3128\n", wantErr: true},
+		{name: "loopback rejected on kubernetes", yaml: "credential_proxy_url: http://localhost:3128\nbackend:\n  kubernetes: {}\n", wantErr: true},
 		{name: "invalid URL rejected", args: []string{"--credential-proxy-url=ftp://bad:3128"}, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

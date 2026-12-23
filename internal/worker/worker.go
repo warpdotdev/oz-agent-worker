@@ -201,13 +201,9 @@ func New(ctx context.Context, config Config) (*Worker, error) {
 	if config.OneShot {
 		config.MaxConcurrentTasks = 1
 	}
-	credentialProxyURL, err := ValidateCredentialProxyURL(config.CredentialProxyURL)
+	credentialProxyURL, err := ValidateCredentialProxyURLForBackend(config.CredentialProxyURL, backendType)
 	if err != nil {
 		return nil, err
-	}
-	if credentialProxyURL != nil && backendType != "direct" {
-		log.Warnf(ctx, "credential_proxy_url is currently only supported on the direct backend; ignoring for backend %q", backendType)
-		credentialProxyURL = nil
 	}
 
 	var backend Backend
@@ -1042,12 +1038,12 @@ func (w *Worker) executeTask(ctx context.Context, taskCancel context.CancelFunc,
 			}
 			return
 		}
-		defer setup.Cleanup()
+		setup.NoProxy = buildCredentialProxyNoProxy(params.EnvVars, w.config.ServerRootURL, w.config.SessionSharingServerURL, w.credentialProxyURL.String())
 		params.Logs.AddEnv(map[string]string{
 			"WARP_CREDENTIAL_PROXY_CLIENT_TOKEN": setup.Token,
 			"WARP_CREDENTIAL_PROXY_AUTH_URL":     setup.ProxyURLWithAuth,
 		})
-		params.EnvVars = mergeEnvVars(params.EnvVars, setup.EnvVars(params.EnvVars, w.config.ServerRootURL, w.config.SessionSharingServerURL))
+		params.CredentialProxy = setup
 		log.Infof(ctx, "Configured self-hosted credential proxy for task %s -> %s (pinned CA %s)", taskID, w.credentialProxyURL.String(), setup.PinnedFingerprint[:12])
 	}
 

@@ -103,7 +103,7 @@ func TestKubernetesSetupOutputCannotOverwriteMetadata(t *testing.T) {
 	if err := os.WriteFile(envFile, []byte("WARP_METADATA_EMPTY=changed\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	script := strings.Replace(kubernetesTaskWrapperScript([]string{"WARP_METADATA_EMPTY="}), `exec /agent/entrypoint.sh "$@"`, "exit 0", 1)
+	script := strings.Replace(kubernetesTaskWrapperScript([]string{"WARP_METADATA_EMPTY="}, false), `exec /agent/entrypoint.sh "$@"`, "exit 0", 1)
 	cmd := exec.Command("/bin/sh", "-c", script)
 	cmd.Env = append(os.Environ(), "OZ_ENVIRONMENT_FILE="+envFile, "WARP_METADATA_EMPTY=")
 	output, err := cmd.CombinedOutput()
@@ -175,7 +175,7 @@ func TestKubernetesSetupCanAssignNonMetadataNames(t *testing.T) {
 			if err := os.WriteFile(envFile, []byte("WARP_METADATA_PHANTOM=configured\nWARP_METADATA_OPERATOR=changed\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			script := strings.Replace(kubernetesTaskWrapperScript(tc.taskEnv), `exec /agent/entrypoint.sh "$@"`,
+			script := strings.Replace(kubernetesTaskWrapperScript(tc.taskEnv, false), `exec /agent/entrypoint.sh "$@"`,
 				`test "$WARP_METADATA_PHANTOM" = configured && test "$WARP_METADATA_OPERATOR" = changed`, 1)
 			cmd := exec.Command("/bin/sh", "-c", script)
 			cmd.Env = append(os.Environ(), tc.taskEnv...)

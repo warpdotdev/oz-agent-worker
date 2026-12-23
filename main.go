@@ -46,7 +46,7 @@ var CLI struct {
 	OneShot                 bool     `help:"Exit after running one task (direct backend only)"`
 	CollectTaskLogs         *bool    `help:"Collect per-task logs requested by the server (default: true)" env:"OZ_COLLECT_TASK_LOGS"`
 	IdleOnComplete          string   `help:"How long to keep the oz agent alive after a task completes, for follow-ups (e.g. 45m, 10m, 0s). Defaults to 45m when not set."`
-	CredentialProxyURL      string   `help:"URL of a self-hosted warp-credential-proxy instance (e.g. http://127.0.0.1:3128)" env:"OZ_CREDENTIAL_PROXY_URL"`
+	CredentialProxyURL      string   `help:"URL of a self-hosted warp-credential-proxy instance (e.g. http://proxy.internal:3128)" env:"OZ_CREDENTIAL_PROXY_URL"`
 	SessionSharingServerURL string   `help:"Session sharing server WebSocket URL to pass through to the oz CLI (e.g. ws://127.0.0.1:8081)" hidden:""`
 }
 
@@ -199,7 +199,7 @@ func mergeConfig(fileConfig *config.FileConfig) (worker.Config, error) {
 	if credentialProxyURL == "" && fileConfig != nil {
 		credentialProxyURL = fileConfig.CredentialProxyURL
 	}
-	if _, err := worker.ValidateCredentialProxyURL(credentialProxyURL); err != nil {
+	if _, err := worker.ValidateCredentialProxyURLForBackend(credentialProxyURL, backendType); err != nil {
 		return worker.Config{}, err
 	}
 

@@ -188,6 +188,11 @@ func (b *DirectBackend) ExecuteTask(ctx context.Context, params *TaskParams) (re
 	if err := validateMetadataEnvConflicts(params.EnvVars, append(envSliceFromMap(b.config.Env), os.Environ()...)); err != nil {
 		return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonWorkspaceSetup, err))
 	}
+	if params.CredentialProxy != nil {
+		if err := validateCredentialProxyEnvConflicts(envSliceFromMap(b.config.Env)); err != nil {
+			return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonWorkspaceSetup, err))
+		}
+	}
 	params.Logs.AddEnv(b.config.Env)
 	taskID := params.TaskID
 	standbyID := params.StandbyID
@@ -289,11 +294,24 @@ func (b *DirectBackend) ExecuteTask(ctx context.Context, params *TaskParams) (re
 		}
 	}()
 
+	var proxyEnv []string
+	if params.CredentialProxy != nil {
+		caFiles, err := params.CredentialProxy.WriteHostCAFiles(nil)
+		if err != nil {
+			return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonWorkspaceSetup, fmt.Errorf("failed to write credential proxy CA files: %w", err)))
+		}
+		defer caFiles.Cleanup()
+		proxyEnv = params.CredentialProxy.EnvVars(caFiles.ProxyCAPath, caFiles.CombinedCAPath, false)
+	}
+
 	// 3. Build environment variables: common + config-level.
 	envVars := make([]string, len(params.EnvVars))
 	copy(envVars, params.EnvVars)
 	for key, value := range b.config.Env {
 		envVars = append(envVars, fmt.Sprintf("%s=%s", key, value))
+	}
+	if len(proxyEnv) > 0 {
+		envVars = mergeEnvVars(envVars, proxyEnv)
 	}
 	envVars = mergeEnvVars(envVars, harnessEnvVars(workspaceDir, params))
 	envVars = mergeEnvVars(envVars, gitConfigEnv)
@@ -328,6 +346,11 @@ func (b *DirectBackend) ExecuteTask(ctx context.Context, params *TaskParams) (re
 	params.Logs.AddEnv(setupScriptEnv)
 	if err := validateMetadataEnvConflicts(params.EnvVars, envSliceFromMap(setupScriptEnv)); err != nil {
 		return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonSetupCommand, err))
+	}
+	if params.CredentialProxy != nil {
+		if err := validateCredentialProxyEnvConflicts(envSliceFromMap(setupScriptEnv)); err != nil {
+			return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonSetupCommand, err))
+		}
 	}
 	var setupScriptVars []string
 	for key, value := range setupScriptEnv {
