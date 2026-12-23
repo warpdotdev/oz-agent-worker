@@ -138,6 +138,11 @@ func (b *DockerBackend) ExecuteTask(ctx context.Context, params *TaskParams) (re
 	if err := validateMetadataEnvConflicts(params.EnvVars, envSliceFromMap(b.config.Env)); err != nil {
 		return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonContainerCreate, err))
 	}
+	if params.CredentialProxy != nil {
+		if err := validateCredentialProxyEnvConflicts(envSliceFromMap(b.config.Env)); err != nil {
+			return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonContainerCreate, err))
+		}
+	}
 	params.Logs.AddEnv(b.config.Env)
 	labels, key, containerName := b.dockerUnitIdentity(params)
 	dockerClient := b.dockerClient
@@ -167,15 +172,7 @@ func (b *DockerBackend) ExecuteTask(ctx context.Context, params *TaskParams) (re
 	}
 	doneSidecarPrep(false)
 
-	// Start with common env vars, then append backend-specific config env vars.
-	envVars := make([]string, len(params.EnvVars))
-	copy(envVars, params.EnvVars)
-	for key, value := range b.config.Env {
-		envVars = append(envVars, fmt.Sprintf("%s=%s", key, value))
-	}
-
-	// Build Docker-specific command: entrypoint prefix + base args.
-	cmd := append([]string{"/agent/entrypoint.sh"}, params.BaseArgs...)
+	cmd, envVars := dockerContainerCommandAndEnv(params, b.config.Env)
 
 	log.Debugf(ctx, "Creating Docker container with image=%s", imageName)
 
@@ -306,6 +303,31 @@ func (b *DockerBackend) ExecuteTask(ctx context.Context, params *TaskParams) (re
 // a hard cap: MemorySwap is pinned to Memory so the container cannot exceed memory_gb via
 // swap, matching the Kubernetes backend's memory limit and the requested SKU size regardless
 // of host swap configuration.
+func dockerContainerCommandAndEnv(params *TaskParams, configuredEnv map[string]string) ([]string, []string) {
+	// Start with common env vars, then append backend-specific config env vars.
+	envVars := make([]string, len(params.EnvVars))
+	copy(envVars, params.EnvVars)
+	for key, value := range configuredEnv {
+		envVars = append(envVars, fmt.Sprintf("%s=%s", key, value))
+	}
+	if params.CredentialProxy != nil {
+		envVars = mergeEnvVars(envVars, params.CredentialProxy.EnvVars(
+			credentialProxyContainerCAPath,
+			credentialProxyContainerCombinedCAPath,
+			true,
+		))
+		cmd := append([]string{
+			"/bin/sh",
+			"-c",
+			credentialProxyDockerWrapperScript(),
+			"oz-task",
+		}, params.BaseArgs...)
+		return cmd, envVars
+	}
+	cmd := append([]string{"/agent/entrypoint.sh"}, params.BaseArgs...)
+	return cmd, envVars
+}
+
 func dockerResourcesForShape(shape *types.InstanceShape) container.Resources {
 	var res container.Resources
 	if shape == nil {

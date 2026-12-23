@@ -57,3 +57,23 @@ The dispatch contract:
 
 Because dispatched tasks run independently of the worker process, the command backend does not consume a local concurrency slot for the lifetime of the remote task, and worker shutdown does not cancel already-dispatched tasks.
 The runtime *must* report completion by executing `oz harness-support report-shutdown` using the provided run ID.
+
+## Self-hosted credential proxy
+
+Set top-level `credential_proxy_url` (or `OZ_CREDENTIAL_PROXY_URL` /
+`--credential-proxy-url`) to an address reachable from your remote runtime. When
+a task has `credential_proxy_required`, the worker verifies the proxy CA and
+includes `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `NO_PROXY`,
+`no_proxy`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`,
+`GIT_SSL_CAINFO`, `AWS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, and
+`WARP_CREDENTIAL_PROXY_CA_CERT` in the dispatch payload's `env` map (never in the
+dispatch subprocess environment).
+
+Before starting `oz`, the remote runtime must write two files readable by the
+user running `oz`:
+
+1. Write the PEM value of `WARP_CREDENTIAL_PROXY_CA_CERT` to the path in
+   `NODE_EXTRA_CA_CERTS` (`/tmp/warp-credential-proxy/proxy-ca.pem`).
+2. Build the combined CA bundle (the runtime's system CA bundle followed by a
+   newline and `WARP_CREDENTIAL_PROXY_CA_CERT`) at the path in `SSL_CERT_FILE`
+   (`/tmp/warp-credential-proxy/combined-ca.pem`).

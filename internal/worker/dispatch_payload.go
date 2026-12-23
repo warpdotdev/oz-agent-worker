@@ -39,6 +39,16 @@ func NewDispatchPayload(params *TaskParams, serverRootURL, workerID string) *Dis
 		key, value, _ := strings.Cut(entry, "=")
 		env[key] = value
 	}
+	if params.CredentialProxy != nil {
+		for _, entry := range params.CredentialProxy.EnvVars(
+			credentialProxyContainerCAPath,
+			credentialProxyContainerCombinedCAPath,
+			true,
+		) {
+			key, value, _ := strings.Cut(entry, "=")
+			env[key] = value
+		}
+	}
 
 	return &DispatchPayload{
 		Version:       DispatchPayloadVersion,

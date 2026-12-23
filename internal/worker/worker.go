@@ -61,6 +61,9 @@ type Config struct {
 	// IdleOnComplete is passed to the oz CLI's --idle-on-complete flag for every task.
 	// Empty string means use the oz CLI default (45m). Use "0s" to disable idle.
 	IdleOnComplete string
+	// CredentialProxyURL, when non-empty, points to the self-hosted
+	// warp-credential-proxy instance used for tasks that require proxied secrets.
+	CredentialProxyURL string
 	// SessionSharingServerURL, when non-empty, is forwarded to the oz CLI via --session-sharing-server-url.
 	SessionSharingServerURL string
 	CollectTaskLogs         bool
@@ -104,6 +107,7 @@ type Worker struct {
 	stopStandbyWatcher context.CancelFunc
 	standbyWatcherDone chan struct{}
 	capabilities       backendCapabilities
+	credentialProxyURL *url.URL
 	// heartbeatInterval is how often the worker pings the server. It defaults
 	// to HeartbeatInterval and is overridable in tests.
 	heartbeatInterval time.Duration
@@ -197,6 +201,10 @@ func New(ctx context.Context, config Config) (*Worker, error) {
 	if config.OneShot {
 		config.MaxConcurrentTasks = 1
 	}
+	credentialProxyURL, err := ValidateCredentialProxyURLForBackend(config.CredentialProxyURL, backendType)
+	if err != nil {
+		return nil, err
+	}
 
 	var backend Backend
 	switch config.BackendType {
@@ -240,17 +248,18 @@ func New(ctx context.Context, config Config) (*Worker, error) {
 	}
 
 	return &Worker{
-		config:            config,
-		ctx:               ctx,
-		outbound:          newOutboundQueue(256),
-		activeTasks:       make(map[taskExecution]activeTask),
-		standbys:          make(map[string]*standbyEntry),
-		oneShot:           newOneShotState(),
-		backend:           backend,
-		capabilities:      capabilities,
-		taskSemaphore:     taskSemaphore,
-		standbySemaphore:  standbySemaphore,
-		heartbeatInterval: HeartbeatInterval,
+		config:             config,
+		ctx:                ctx,
+		outbound:           newOutboundQueue(256),
+		activeTasks:        make(map[taskExecution]activeTask),
+		standbys:           make(map[string]*standbyEntry),
+		oneShot:            newOneShotState(),
+		backend:            backend,
+		capabilities:       capabilities,
+		credentialProxyURL: credentialProxyURL,
+		taskSemaphore:      taskSemaphore,
+		standbySemaphore:   standbySemaphore,
+		heartbeatInterval:  HeartbeatInterval,
 	}, nil
 }
 
@@ -1003,6 +1012,41 @@ func (w *Worker) executeTask(ctx context.Context, taskCancel context.CancelFunc,
 			}
 		}
 	}
+	if assignment.CredentialProxyRequired {
+		if w.credentialProxyURL == nil {
+			err := errors.New("task requires a self-hosted credential proxy, but credential_proxy_url is not configured on this worker")
+			log.Errorf(ctx, "Credential proxy setup failed for task %s: %v", taskID, err)
+			result = metrics.TaskResultFailed
+			finishLogs()
+			if statusErr := w.sendTaskFailed(taskID, assignment.ExecutionID, err.Error(), metrics.TaskFailureReasonWorkspaceSetup, 0, nil); statusErr != nil {
+				log.Errorf(ctx, "Failed to send task failed message: %v", statusErr)
+			}
+			return
+		}
+		executionAPIKey := assignment.EnvVars[warpAPIKeyEnv]
+		setup, setupErr := prepareCredentialProxy(backendCtx, credentialProxyConfig{
+			ServerRootURL:    w.config.ServerRootURL,
+			UpstreamProxyURL: w.credentialProxyURL,
+			ExecutionAPIKey:  executionAPIKey,
+		})
+		if setupErr != nil {
+			log.Errorf(ctx, "Failed to prepare credential proxy for task %s: %v", taskID, setupErr)
+			result = metrics.TaskResultFailed
+			finishLogs()
+			if statusErr := w.sendTaskFailed(taskID, assignment.ExecutionID, fmt.Sprintf("Failed to prepare credential proxy: %v", setupErr), metrics.TaskFailureReasonWorkspaceSetup, 0, nil); statusErr != nil {
+				log.Errorf(ctx, "Failed to send task failed message: %v", statusErr)
+			}
+			return
+		}
+		setup.NoProxy = buildCredentialProxyNoProxy(params.EnvVars, w.config.ServerRootURL, w.config.SessionSharingServerURL, w.credentialProxyURL.String())
+		params.Logs.AddEnv(map[string]string{
+			"WARP_CREDENTIAL_PROXY_CLIENT_TOKEN": setup.Token,
+			"WARP_CREDENTIAL_PROXY_AUTH_URL":     setup.ProxyURLWithAuth,
+		})
+		params.CredentialProxy = setup
+		log.Infof(ctx, "Configured self-hosted credential proxy for task %s -> %s (pinned CA %s)", taskID, w.credentialProxyURL.String(), setup.PinnedFingerprint[:12])
+	}
+
 	log.Infof(ctx, "Starting task execution: taskID=%s, title=%s", taskID, assignment.Task.Title)
 	metrics.AddTaskEvent(ctx, "task.started")
 
