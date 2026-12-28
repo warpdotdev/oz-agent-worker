@@ -184,3 +184,17 @@ in Helm values.
 Nonzero CLI flags `--kubernetes-qps` and `--kubernetes-burst` override file
 settings. Zero or omitted settings use the defaults; negative values and
 non-finite QPS are rejected.
+
+## Self-hosted credential proxy
+
+Set top-level `credential_proxy_url` (or `OZ_CREDENTIAL_PROXY_URL` /
+`--credential-proxy-url`) to a Service or cluster-reachable address for your
+`warp-credential-proxy`. Loopback URLs (`localhost`, `127.0.0.0/8`, `::1`) are
+rejected at startup. For proxied tasks, the worker injects the proxy variables
+and `WARP_CREDENTIAL_PROXY_CA_CERT` into the `task` container only (the `setup`
+init container does not receive them), and the task wrapper script writes
+`/tmp/warp-credential-proxy/proxy-ca.pem` and
+`/tmp/warp-credential-proxy/combined-ca.pem` before `exec`'ing
+`/agent/entrypoint.sh`. Operator task environment variables (from `--env` or
+`pod_template` `task` container `env`) must not override the proxy or CA
+variables on a proxied task.

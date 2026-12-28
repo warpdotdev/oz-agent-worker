@@ -202,6 +202,9 @@ type TaskAssignmentMessage struct {
 	InstanceShape *InstanceShape `json:"instance_shape,omitempty"`
 	// Platform, when set, is the runner's explicitly configured OS/architecture.
 	Platform *Platform `json:"platform,omitempty"`
+	// CredentialProxyRequired is true when the execution uses proxied secrets and
+	// requires the worker to mint a client JWT and configure its self-hosted proxy.
+	CredentialProxyRequired bool `json:"credential_proxy_required,omitempty"`
 }
 
 // TaskClaimedMessage is sent from worker to server after successfully claiming a task

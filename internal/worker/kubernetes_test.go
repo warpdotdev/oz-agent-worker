@@ -130,7 +130,7 @@ func TestKubernetesSidecarMaterializationScriptMatchesExpectedShell(t *testing.T
 }
 
 func TestKubernetesTaskWrapperScriptDelegatesToEntrypoint(t *testing.T) {
-	script := kubernetesTaskWrapperScript(nil)
+	script := kubernetesTaskWrapperScript(nil, false)
 	requiredSnippets := []string{
 		". \"$OZ_ENVIRONMENT_FILE\"",
 		"exec /agent/entrypoint.sh \"$@\"",

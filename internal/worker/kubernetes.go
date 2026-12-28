@@ -277,6 +277,11 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 	if err := validateMetadataEnvConflicts(params.EnvVars, configuredEnv); err != nil {
 		return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonContainerCreate, err))
 	}
+	if params.CredentialProxy != nil {
+		if err := validateCredentialProxyEnvConflicts(configuredEnv); err != nil {
+			return executeError(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonContainerCreate, err))
+		}
+	}
 	params.Logs.AddEnv(b.config.TaskEnv)
 	taskVolumeConfig := b.config.TaskVolume
 	var additionalPaths []string
@@ -407,7 +412,23 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 		})
 	}
 
-	mainEnvVars := envStringsToKubernetesEnv(mainEnv)
+	mainContainerEnv := mainEnv
+	if params.CredentialProxy != nil {
+		proxyEnv := params.CredentialProxy.EnvVars(
+			credentialProxyContainerCAPath,
+			credentialProxyContainerCombinedCAPath,
+			true,
+		)
+		for i, entry := range proxyEnv {
+			name, value, hasEquals := strings.Cut(entry, "=")
+			if hasEquals {
+				// Kubernetes expands $(NAME) and $$ in EnvVar.Value; keep proxy URLs and PEM literal.
+				proxyEnv[i] = name + "=" + strings.ReplaceAll(value, "$", "$$")
+			}
+		}
+		mainContainerEnv = mergeEnvVars(mainContainerEnv, proxyEnv)
+	}
+	mainEnvVars := envStringsToKubernetesEnv(mainContainerEnv)
 	mainContainer := corev1.Container{
 		Name:            kubernetesTaskContainerName,
 		Image:           params.DockerImage,
@@ -415,7 +436,7 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 		Command: []string{
 			"/bin/sh",
 			"-c",
-			kubernetesTaskWrapperScript(params.EnvVars),
+			kubernetesTaskWrapperScript(params.EnvVars, params.CredentialProxy != nil),
 			"oz-task",
 		},
 		Args:         params.BaseArgs,
@@ -1773,23 +1794,31 @@ func executionIDOrTaskID(taskID, executionID string) string {
 	return taskID
 }
 
-func kubernetesTaskWrapperScript(taskEnv []string) string {
+func kubernetesTaskWrapperScript(taskEnv []string, hasCredentialProxy bool) string {
 	var lines []string
 	for _, entry := range taskEnv {
 		name, _, hasEquals := strings.Cut(entry, "=")
 		if hasEquals && strings.HasPrefix(name, metadataEnvPrefix) {
-			lines = append(lines, "readonly '"+strings.ReplaceAll(name, "'", "'\\''")+"'")
+			lines = append(lines, "readonly "+shellSingleQuote(name))
 		}
 	}
-	return strings.Join(append(lines, []string{
+	if hasCredentialProxy {
+		for _, name := range credentialProxyReadonlyEnvNames {
+			lines = append(lines, "readonly "+shellSingleQuote(name))
+		}
+	}
+	lines = append(lines,
 		"if [ -f \"$OZ_ENVIRONMENT_FILE\" ]; then",
 		"  set -a",
 		"  . \"$OZ_ENVIRONMENT_FILE\"",
 		"  set +a",
 		"fi",
-		"",
-		"exec /agent/entrypoint.sh \"$@\"",
-	}...), "\n")
+	)
+	if hasCredentialProxy {
+		lines = append(lines, "", credentialProxyContainerCASetupScript())
+	}
+	lines = append(lines, "", "exec /agent/entrypoint.sh \"$@\"")
+	return strings.Join(lines, "\n")
 }
 
 func kubernetesSidecarMaterializationScript() string {

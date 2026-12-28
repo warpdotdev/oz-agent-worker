@@ -27,8 +27,9 @@ type FileConfig struct {
 	// TODO: Remove idle_on_complete from worker config/schema after task-level
 	// config.idle_timeout_minutes is fully rolled out and legacy worker-level
 	// overrides are no longer needed.
-	IdleOnComplete *string       `yaml:"idle_on_complete"`
-	Backend        BackendConfig `yaml:"backend"`
+	IdleOnComplete     *string       `yaml:"idle_on_complete"`
+	CredentialProxyURL string        `yaml:"credential_proxy_url" validate:"omitempty,no_whitespace"`
+	Backend            BackendConfig `yaml:"backend"`
 }
 
 // BackendConfig contains the backend selection.

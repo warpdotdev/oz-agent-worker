@@ -201,6 +201,11 @@ type TaskParams struct {
 	// other backends ignore it.
 	Platform *types.Platform
 
+	// CredentialProxy, when non-nil, carries the minted client JWT and pinned CA
+	// certificate for a task with credential_proxy_required. Each backend places
+	// the CA files in a location readable inside the task.
+	CredentialProxy *credentialProxySetup
+
 	// SetupEvents reports worker-observed setup phase durations to warp-server.
 	// It may be nil, and all of its methods are safe to call on a nil reporter.
 	SetupEvents *setupEventReporter

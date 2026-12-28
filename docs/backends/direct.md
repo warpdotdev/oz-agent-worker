@@ -107,3 +107,14 @@ backend:
 
 Use platform-appropriate shell syntax for hooks on Windows. Generated credentials
 belong in the environment file, not in hook output.
+
+## Self-hosted credential proxy
+
+Set top-level `credential_proxy_url` (or `OZ_CREDENTIAL_PROXY_URL` /
+`--credential-proxy-url`) to route tasks with `credential_proxy_required` through
+your `warp-credential-proxy`. Loopback URLs (such as `http://127.0.0.1:3128`) are
+allowed on the direct backend. For each proxied task, the worker writes temporary
+proxy and combined CA files on the host, points the proxy and CA environment
+variables at them, and removes the temporary directory when the task finishes.
+Operator `environment` entries and `OZ_ENVIRONMENT_FILE` entries must not override
+those proxy or CA variables on a proxied task.

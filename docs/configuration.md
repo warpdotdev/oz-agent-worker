@@ -30,6 +30,7 @@ override does not translate another backend's YAML into the chosen backend.
 | `one_shot` | `false` | Direct only: accept one task, force concurrency to `1`, then exit. |
 | `collect_task_logs` | `true` | Collect task logs when requested by the server; [limitations and redaction](monitoring.md#per-task-logs). |
 | `idle_on_complete` | Unset (CLI default `45m`) | Legacy agent follow-up idle duration, e.g. `10m` or `0s`; task-level idle configuration may supersede it. |
+| `credential_proxy_url` | Unset | Base URL of a self-hosted `warp-credential-proxy` (e.g. `http://proxy.internal:3128`). Supported on all backends; loopback hosts are rejected on Docker and Kubernetes. |
 | `backend` | Docker | One backend configuration object; follow the [backend guides](README.md#choose-a-backend). |
 
 For example, add these shared keys above any single backend block:
@@ -42,6 +43,7 @@ max_prewarmed_sandboxes: 2
 one_shot: false
 collect_task_logs: true
 idle_on_complete: 10m
+credential_proxy_url: http://proxy.internal:3128
 backend:
   docker: {}
 ```
@@ -57,6 +59,7 @@ YAML, then backend defaults apply. There are important exceptions:
 - `--one-shot` enables one-shot mode; omitting it does not override YAML `true`.
 - `--no-cleanup` disables cleanup; omitting it does not override YAML `false`.
 - `--collect-task-logs` overrides `OZ_COLLECT_TASK_LOGS`, which overrides YAML.
+- `--credential-proxy-url` overrides `OZ_CREDENTIAL_PROXY_URL`, which overrides YAML `credential_proxy_url`.
 - Docker volumes from YAML and `--volumes` are concatenated.
 - `--env` entries override same-name backend environment entries.
 
@@ -65,7 +68,8 @@ Examples of every public flag, grouped by purpose:
 ```bash
 oz-agent-worker --config-file worker.yaml --worker-id my-worker --backend docker \
   --log-level debug --max-concurrent-tasks 4 --max-prewarmed-sandboxes 2 \
-  --collect-task-logs=false --idle-on-complete 10m
+  --collect-task-logs=false --idle-on-complete 10m \
+  --credential-proxy-url http://proxy.internal:3128
 
 oz-agent-worker --backend docker --worker-id my-worker --no-cleanup \
   --volumes /srv/oz/cache:/cache:ro --env BUILD_MODE=debug
@@ -121,3 +125,29 @@ docker run -v /var/run/docker.sock:/var/run/docker.sock \
 ```
 
 When configuring the Kubernetes backend via YAML or Helm, declarative task-container env belongs in `backend.kubernetes.pod_template` / `kubernetesBackend.podTemplate` rather than a separate top-level Kubernetes env list. The `-e` / `--env` flags remain available as backend-agnostic runtime overrides.
+
+## Self-hosted credential proxy
+
+Set `credential_proxy_url` (or `OZ_CREDENTIAL_PROXY_URL` / `--credential-proxy-url`)
+to the base URL (`http://host:port` or `https://host:port`, with no userinfo, path,
+query, or fragment) of your `warp-credential-proxy` instance.
+
+When a task arrives with `credential_proxy_required`, the worker mints a
+per-execution client token from Warp, downloads `<credential_proxy_url>/_internal/ca`,
+verifies its SHA-256 fingerprint against the server-authorized `ca_fingerprints`,
+and configures `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`,
+`NO_PROXY`, `no_proxy`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`,
+`GIT_SSL_CAINFO`, `AWS_CA_BUNDLE`, and `NODE_EXTRA_CA_CERTS` for the task.
+
+- **Direct**: loopback URLs are allowed; the worker writes temporary CA files on
+  the host and removes them when the task exits.
+- **Docker and Kubernetes**: loopback URLs are rejected at startup because task
+  containers cannot reach the worker's loopback interface. The worker passes the
+  verified CA PEM in `WARP_CREDENTIAL_PROXY_CA_CERT` and builds the CA files inside
+  the container before starting `/agent/entrypoint.sh`.
+- **Command**: the proxy variables and `WARP_CREDENTIAL_PROXY_CA_CERT` are included
+  in the dispatch payload's `env` map; see [Command backend](backends/command.md#self-hosted-credential-proxy).
+
+Operator-configured task environment variables must not override any of these
+proxy or CA variables on a proxied task; the worker fails the task if a conflict
+is detected. Tasks without `credential_proxy_required` are unaffected.

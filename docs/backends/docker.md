@@ -85,3 +85,16 @@ export DOCKER_TLS_VERIFY=1
 export DOCKER_CERT_PATH="/path/to/certs"
 oz-agent-worker --worker-id "my-worker"
 ```
+
+## Self-hosted credential proxy
+
+Set top-level `credential_proxy_url` (or `OZ_CREDENTIAL_PROXY_URL` /
+`--credential-proxy-url`) to an address reachable from task containers. Loopback
+URLs (`localhost`, `127.0.0.0/8`, `::1`) are rejected at startup. For proxied
+tasks, the worker passes the verified CA PEM in `WARP_CREDENTIAL_PROXY_CA_CERT`
+and wraps container startup with a `/bin/sh` snippet that writes
+`/tmp/warp-credential-proxy/proxy-ca.pem` and
+`/tmp/warp-credential-proxy/combined-ca.pem` (using the image's system CA bundle,
+or `/agent/etc/ssl/certs/ca-certificates.crt` if the image has none) before
+`exec`'ing `/agent/entrypoint.sh`. Operator `environment` entries must not
+override the proxy or CA variables on a proxied task.
