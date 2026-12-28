@@ -510,7 +510,7 @@ func newHookCommand(ctx context.Context, command, dir string, env []string, repo
 // mergeEnvVars merges base and override env var slices (KEY=VALUE format).
 // Override entries take precedence over base entries with the same key.
 func mergeEnvVars(base, override []string) []string {
-	envMap := make(map[string]string, len(base)+len(override))
+	envMap := make(map[string]string, max(len(base), len(override)))
 	var keys []string
 
 	for _, entry := range base {
