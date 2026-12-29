@@ -16,6 +16,7 @@ import (
 	"github.com/warpdotdev/oz-agent-worker/internal/config"
 	"github.com/warpdotdev/oz-agent-worker/internal/log"
 	"github.com/warpdotdev/oz-agent-worker/internal/metrics"
+	"github.com/warpdotdev/oz-agent-worker/internal/types"
 	"github.com/warpdotdev/oz-agent-worker/internal/worker"
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
@@ -203,6 +204,15 @@ func mergeConfig(fileConfig *config.FileConfig) (worker.Config, error) {
 		return worker.Config{}, err
 	}
 
+	var capacity *types.WorkerCapacity
+	if fileConfig != nil && fileConfig.CapacityLimits != nil {
+		var err error
+		capacity, err = fileConfig.CapacityLimits.Parse()
+		if err != nil {
+			return worker.Config{}, err
+		}
+	}
+
 	wc := worker.Config{
 		APIKey:                  CLI.APIKey,
 		WorkerID:                workerID,
@@ -212,6 +222,7 @@ func mergeConfig(fileConfig *config.FileConfig) (worker.Config, error) {
 		BackendType:             backendType,
 		MaxConcurrentTasks:      maxConcurrentTasks,
 		MaxPrewarmedSandboxes:   maxPrewarmedSandboxes,
+		Capacity:                capacity,
 		OneShot:                 oneShot,
 		CollectTaskLogs:         collectTaskLogs,
 		IdleOnComplete:          idleOnComplete,

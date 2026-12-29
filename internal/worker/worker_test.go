@@ -1379,3 +1379,120 @@ func TestHandleTaskAssignmentRejectsAfterShutdownStarts(t *testing.T) {
 		t.Fatalf("message type = %q, want %q", msg.Type, types.MessageTypeTaskRejected)
 	}
 }
+
+func TestConnectCapacityHeaderOmittedWhenUnset(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	gotHeaders := make(chan http.Header, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		gotHeaders <- r.Header.Clone()
+		conn, err := upgrader.Upgrade(rw, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	w := &Worker{
+		ctx: context.Background(),
+		config: Config{
+			APIKey:       "test-key",
+			WorkerID:     "vm-worker-1",
+			WebSocketURL: "ws" + strings.TrimPrefix(srv.URL, "http"),
+		},
+	}
+
+	conn, err := w.connect()
+	if err != nil {
+		t.Fatalf("connect() unexpected error: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	hdr := <-gotHeaders
+	if _, present := hdr[types.WorkerCapacityHeader]; present {
+		t.Fatalf("expected %s header to be omitted, got %v", types.WorkerCapacityHeader, hdr[types.WorkerCapacityHeader])
+	}
+	if hdr.Get("X-Warp-Worker-Capabilities") == "" {
+		t.Fatal("expected X-Warp-Worker-Capabilities header to be present")
+	}
+}
+
+func TestRunSendsCapacityHeaderOnConnectAndReconnect(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	capacityHeaders := make(chan string, 4)
+	capabilitiesHeaders := make(chan string, 4)
+	var connectionCount atomic.Int64
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		capacityHeaders <- r.Header.Get(types.WorkerCapacityHeader)
+		capabilitiesHeaders <- r.Header.Get("X-Warp-Worker-Capabilities")
+		conn, err := upgrader.Upgrade(rw, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		n := connectionCount.Add(1)
+		if n == 1 {
+			// Force the worker to reconnect.
+			return
+		}
+		cancel()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	w := &Worker{
+		ctx: ctx,
+		config: Config{
+			APIKey:       "test-key",
+			WorkerID:     "vm-worker-1",
+			WebSocketURL: "ws" + strings.TrimPrefix(srv.URL, "http"),
+			Capacity: &types.WorkerCapacity{
+				Version:  types.WorkerCapacityVersion,
+				VCPUs:    8,
+				MemoryGB: 24,
+			},
+		},
+		outbound:          newOutboundQueue(16),
+		activeTasks:       make(map[taskExecution]activeTask),
+		backend:           &recordingBackend{},
+		heartbeatInterval: HeartbeatInterval,
+	}
+
+	if err := w.Run(); err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+
+	const wantJSON = `{"version":1,"vcpus":8,"memory_gb":24}`
+	for attempt := 1; attempt <= 2; attempt++ {
+		select {
+		case got := <-capacityHeaders:
+			if got != wantJSON {
+				t.Fatalf("attempt %d: %s = %q, want %q", attempt, types.WorkerCapacityHeader, got, wantJSON)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s header on attempt %d", types.WorkerCapacityHeader, attempt)
+		}
+		select {
+		case caps := <-capabilitiesHeaders:
+			if caps == "" {
+				t.Fatalf("attempt %d: expected X-Warp-Worker-Capabilities header to be present", attempt)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for X-Warp-Worker-Capabilities header on attempt %d", attempt)
+		}
+	}
+}

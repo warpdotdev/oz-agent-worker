@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/warpdotdev/oz-agent-worker/internal/types"
 	"gopkg.in/yaml.v3"
 )
 
@@ -983,6 +984,146 @@ func TestLoadMaxPrewarmedSandboxes(t *testing.T) {
 			if (cfg.MaxPrewarmedSandboxes == nil) != (tc.want == nil) ||
 				(tc.want != nil && *cfg.MaxPrewarmedSandboxes != *tc.want) {
 				t.Fatalf("MaxPrewarmedSandboxes = %v, want %v", cfg.MaxPrewarmedSandboxes, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadCapacityLimits(t *testing.T) {
+	t.Run("omitted", func(t *testing.T) {
+		cfg, err := Load(writeTestConfig(t, "worker_id: vm-worker-1\n"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.CapacityLimits != nil {
+			t.Fatalf("CapacityLimits = %+v, want nil", cfg.CapacityLimits)
+		}
+	})
+
+	t.Run("valid whole vCPU and GiB", func(t *testing.T) {
+		cfg, err := Load(writeTestConfig(t, `
+worker_id: "vm-worker-1"
+capacity_limits:
+  cpu: "8"
+  memory: "24Gi"
+`))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		got, err := cfg.CapacityLimits.Parse()
+		if err != nil {
+			t.Fatalf("Parse() unexpected error: %v", err)
+		}
+		want := &types.WorkerCapacity{
+			Version:  types.WorkerCapacityVersion,
+			VCPUs:    8,
+			MemoryGB: 24,
+		}
+		if *got != *want {
+			t.Fatalf("Parse() = %+v, want %+v", *got, *want)
+		}
+	})
+
+	t.Run("rejects unknown field under capacity_limits", func(t *testing.T) {
+		_, err := Load(writeTestConfig(t, `
+worker_id: "vm-worker-1"
+capacity_limits:
+  cpu: "8"
+  memory: "24Gi"
+  disk: "100Gi"
+`))
+		if err == nil {
+			t.Fatal("expected error for unknown field under capacity_limits")
+		}
+	})
+}
+
+func TestLoadCapacityLimitsRejectsPartialAndInvalidValues(t *testing.T) {
+	tests := []struct {
+		name        string
+		yaml        string
+		wantErrPart string
+	}{
+		{
+			name:        "empty block",
+			yaml:        "worker_id: w\ncapacity_limits: {}\n",
+			wantErrPart: "both cpu and memory",
+		},
+		{
+			name:        "cpu only",
+			yaml:        "worker_id: w\ncapacity_limits:\n  cpu: \"8\"\n",
+			wantErrPart: "capacity_limits.memory",
+		},
+		{
+			name:        "memory only",
+			yaml:        "worker_id: w\ncapacity_limits:\n  memory: \"24Gi\"\n",
+			wantErrPart: "capacity_limits.cpu",
+		},
+		{
+			name:        "zero cpu",
+			yaml:        "worker_id: w\ncapacity_limits:\n  cpu: \"0\"\n  memory: \"24Gi\"\n",
+			wantErrPart: "whole vCPU",
+		},
+		{
+			name:        "negative cpu",
+			yaml:        "worker_id: w\ncapacity_limits:\n  cpu: \"-4\"\n  memory: \"24Gi\"\n",
+			wantErrPart: "whole vCPU",
+		},
+		{
+			name:        "fractional cpu",
+			yaml:        "worker_id: w\ncapacity_limits:\n  cpu: \"1.5\"\n  memory: \"24Gi\"\n",
+			wantErrPart: "whole vCPU",
+		},
+		{
+			name:        "millicore cpu",
+			yaml:        "worker_id: w\ncapacity_limits:\n  cpu: \"500m\"\n  memory: \"24Gi\"\n",
+			wantErrPart: "whole vCPU",
+		},
+		{
+			name:        "signed plus cpu",
+			yaml:        "worker_id: w\ncapacity_limits:\n  cpu: \"+8\"\n  memory: \"24Gi\"\n",
+			wantErrPart: "whole vCPU",
+		},
+		{
+			name:        "zero memory",
+			yaml:        "worker_id: w\ncapacity_limits:\n  cpu: \"8\"\n  memory: \"0Gi\"\n",
+			wantErrPart: "whole GiB",
+		},
+		{
+			name:        "negative memory",
+			yaml:        "worker_id: w\ncapacity_limits:\n  cpu: \"8\"\n  memory: \"-24Gi\"\n",
+			wantErrPart: "whole GiB",
+		},
+		{
+			name:        "decimal SI memory unit",
+			yaml:        "worker_id: w\ncapacity_limits:\n  cpu: \"8\"\n  memory: \"24G\"\n",
+			wantErrPart: "whole GiB",
+		},
+		{
+			name:        "sub-GiB memory unit",
+			yaml:        "worker_id: w\ncapacity_limits:\n  cpu: \"8\"\n  memory: \"512Mi\"\n",
+			wantErrPart: "whole GiB",
+		},
+		{
+			name:        "fractional GiB memory",
+			yaml:        "worker_id: w\ncapacity_limits:\n  cpu: \"8\"\n  memory: \"1.5Gi\"\n",
+			wantErrPart: "whole GiB",
+		},
+		{
+			name:        "unitless memory",
+			yaml:        "worker_id: w\ncapacity_limits:\n  cpu: \"8\"\n  memory: \"24\"\n",
+			wantErrPart: "whole GiB",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Load(writeTestConfig(t, tt.yaml))
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tt.wantErrPart)
+			}
+			if !strings.Contains(err.Error(), tt.wantErrPart) {
+				t.Fatalf("Load() error = %q, want substring %q", err.Error(), tt.wantErrPart)
 			}
 		})
 	}
