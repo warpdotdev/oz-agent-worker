@@ -27,6 +27,20 @@ type WebSocketMessage struct {
 // PrewarmedSandboxesCapability tells the server that this worker can run standby sandboxes.
 const PrewarmedSandboxesCapability = "prewarmed-sandboxes-v1"
 
+// WorkerCapacityHeader is the HTTP upgrade header carrying a worker's advertised capacity.
+const WorkerCapacityHeader = "X-Warp-Worker-Capacity"
+
+// WorkerCapacityVersion is the wire schema version for WorkerCapacity.
+const WorkerCapacityVersion = 1
+
+// WorkerCapacity is the JSON payload sent in WorkerCapacityHeader during WebSocket
+// connect and reconnect handshakes.
+type WorkerCapacity struct {
+	Version  int `json:"version"`
+	VCPUs    int `json:"vcpus"`
+	MemoryGB int `json:"memory_gb"`
+}
+
 const (
 	MessageTypePrewarmCreate   MessageType = "prewarm_create"
 	MessageTypePrewarmDestroy  MessageType = "prewarm_destroy"

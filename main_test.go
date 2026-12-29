@@ -10,6 +10,7 @@ import (
 
 	"github.com/alecthomas/kong"
 	"github.com/warpdotdev/oz-agent-worker/internal/config"
+	"github.com/warpdotdev/oz-agent-worker/internal/types"
 	"github.com/warpdotdev/oz-agent-worker/internal/worker"
 	"gopkg.in/yaml.v3"
 )
@@ -867,4 +868,47 @@ func TestMergeConfigMaxPrewarmedSandboxes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMergeConfigCapacityLimits(t *testing.T) {
+	t.Run("omitted leaves Capacity nil and preserves max_concurrent_tasks", func(t *testing.T) {
+		resetCLIForTest()
+		t.Cleanup(resetCLIForTest)
+		wc, err := mergeConfig(&config.FileConfig{
+			WorkerID:           "vm-worker-1",
+			MaxConcurrentTasks: intPtr(4),
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if wc.Capacity != nil {
+			t.Fatalf("Capacity = %+v, want nil", wc.Capacity)
+		}
+		if wc.MaxConcurrentTasks != 4 {
+			t.Fatalf("MaxConcurrentTasks = %d, want 4", wc.MaxConcurrentTasks)
+		}
+	})
+
+	t.Run("valid capacity_limits populates Capacity", func(t *testing.T) {
+		resetCLIForTest()
+		t.Cleanup(resetCLIForTest)
+		wc, err := mergeConfig(&config.FileConfig{
+			WorkerID:           "vm-worker-1",
+			MaxConcurrentTasks: intPtr(4),
+			CapacityLimits: &config.CapacityLimitsConfig{
+				CPU:    "8",
+				Memory: "24Gi",
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := types.WorkerCapacity{Version: 1, VCPUs: 8, MemoryGB: 24}
+		if wc.Capacity == nil || *wc.Capacity != want {
+			t.Fatalf("Capacity = %+v, want %+v", wc.Capacity, want)
+		}
+		if wc.MaxConcurrentTasks != 4 {
+			t.Fatalf("MaxConcurrentTasks = %d, want 4", wc.MaxConcurrentTasks)
+		}
+	})
 }

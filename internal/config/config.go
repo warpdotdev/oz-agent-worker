@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/go-playground/validator/v10"
+	"github.com/warpdotdev/oz-agent-worker/internal/types"
 	"gopkg.in/yaml.v3"
 )
 
@@ -27,9 +29,71 @@ type FileConfig struct {
 	// TODO: Remove idle_on_complete from worker config/schema after task-level
 	// config.idle_timeout_minutes is fully rolled out and legacy worker-level
 	// overrides are no longer needed.
-	IdleOnComplete     *string       `yaml:"idle_on_complete"`
-	CredentialProxyURL string        `yaml:"credential_proxy_url" validate:"omitempty,no_whitespace"`
-	Backend            BackendConfig `yaml:"backend"`
+	IdleOnComplete     *string               `yaml:"idle_on_complete"`
+	CredentialProxyURL string                `yaml:"credential_proxy_url" validate:"omitempty,no_whitespace"`
+	CapacityLimits     *CapacityLimitsConfig `yaml:"capacity_limits"`
+	Backend            BackendConfig         `yaml:"backend"`
+}
+
+// CapacityLimitsConfig holds optional worker-advertised compute capacity limits.
+// When present, both CPU and Memory must be specified as positive whole vCPU
+// and positive whole GiB values respectively.
+type CapacityLimitsConfig struct {
+	CPU    string `yaml:"cpu"`
+	Memory string `yaml:"memory"`
+}
+
+// Parse validates and converts CapacityLimitsConfig into its wire payload.
+func (c *CapacityLimitsConfig) Parse() (*types.WorkerCapacity, error) {
+	if c == nil {
+		return nil, nil
+	}
+	cpuEmpty := strings.TrimSpace(c.CPU) == ""
+	memEmpty := strings.TrimSpace(c.Memory) == ""
+	if cpuEmpty && memEmpty {
+		return nil, errors.New("capacity_limits requires both cpu and memory to be set")
+	}
+	if cpuEmpty {
+		return nil, errors.New("capacity_limits.cpu is required when capacity_limits is set")
+	}
+	if memEmpty {
+		return nil, errors.New("capacity_limits.memory is required when capacity_limits is set")
+	}
+
+	vcpus, ok := parsePositiveWholeInt(c.CPU)
+	if !ok {
+		return nil, fmt.Errorf("invalid capacity_limits.cpu %q: v1 requires a positive whole vCPU integer (e.g. \"8\")", c.CPU)
+	}
+
+	if !strings.HasSuffix(c.Memory, "Gi") {
+		return nil, fmt.Errorf("invalid capacity_limits.memory %q: v1 requires a positive whole GiB value (e.g. \"24Gi\")", c.Memory)
+	}
+	memoryGB, ok := parsePositiveWholeInt(strings.TrimSuffix(c.Memory, "Gi"))
+	if !ok {
+		return nil, fmt.Errorf("invalid capacity_limits.memory %q: v1 requires a positive whole GiB value (e.g. \"24Gi\")", c.Memory)
+	}
+
+	return &types.WorkerCapacity{
+		Version:  types.WorkerCapacityVersion,
+		VCPUs:    vcpus,
+		MemoryGB: memoryGB,
+	}, nil
+}
+
+func parsePositiveWholeInt(raw string) (int, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	val, err := strconv.Atoi(raw)
+	if err != nil || val <= 0 {
+		return 0, false
+	}
+	return val, true
 }
 
 // BackendConfig contains the backend selection.
@@ -203,6 +267,11 @@ func Load(path string) (*FileConfig, error) {
 
 	if err := configValidator.Struct(cfg); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", formatValidationErrors(err))
+	}
+	if cfg.CapacityLimits != nil {
+		if _, err := cfg.CapacityLimits.Parse(); err != nil {
+			return nil, fmt.Errorf("invalid config: %w", err)
+		}
 	}
 
 	return &cfg, nil

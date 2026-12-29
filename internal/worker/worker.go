@@ -55,6 +55,9 @@ type Config struct {
 	MaxConcurrentTasks int
 	// MaxPrewarmedSandboxes caps standby sandboxes held at once; zero shares MaxConcurrentTasks.
 	MaxPrewarmedSandboxes int
+	// Capacity, when non-nil, is advertised to the server in the
+	// X-Warp-Worker-Capacity WebSocket upgrade header on connect and reconnect.
+	Capacity *types.WorkerCapacity
 	// OneShot makes the worker accept one task and exit after it reaches a
 	// terminal outcome. Backend support is validated before initialization.
 	OneShot bool
@@ -200,6 +203,11 @@ func New(ctx context.Context, config Config) (*Worker, error) {
 	}
 	if config.OneShot {
 		config.MaxConcurrentTasks = 1
+	}
+	if config.Capacity != nil {
+		if config.Capacity.Version != types.WorkerCapacityVersion || config.Capacity.VCPUs <= 0 || config.Capacity.MemoryGB <= 0 {
+			return nil, fmt.Errorf("invalid worker capacity: version must be %d and vcpus/memory_gb must be positive", types.WorkerCapacityVersion)
+		}
 	}
 	credentialProxyURL, err := ValidateCredentialProxyURLForBackend(config.CredentialProxyURL, backendType)
 	if err != nil {
@@ -354,6 +362,13 @@ func (w *Worker) connect() (*websocket.Conn, error) {
 		capabilities = append(capabilities, types.PrewarmedSandboxesCapability)
 	}
 	headers["X-Warp-Worker-Capabilities"] = []string{strings.Join(capabilities, ",")}
+	if w.config.Capacity != nil {
+		capacityJSON, err := json.Marshal(w.config.Capacity)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal worker capacity: %w", err)
+		}
+		headers[types.WorkerCapacityHeader] = []string{string(capacityJSON)}
+	}
 
 	log.Infof(w.ctx, "Connecting to %s", u.String())
 	conn, resp, err := websocket.DefaultDialer.Dial(u.String(), headers)
