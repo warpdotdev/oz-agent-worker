@@ -21,6 +21,13 @@ type kubernetesPodObservation struct {
 	users       int
 	mu          sync.Mutex
 	subscribers map[k8stypes.UID]map[chan struct{}]struct{}
+	lastSeen    map[k8stypes.UID]podObservation
+}
+
+type podObservation struct {
+	pod           *corev1.Pod
+	watchDeletion bool
+	multiple      bool
 }
 
 // acquirePodObservation shares one watch while either execution or standby exit
@@ -35,6 +42,7 @@ func (b *KubernetesBackend) acquirePodObservation(ctx context.Context) (*kuberne
 			stop:                stop,
 			done:                make(chan struct{}),
 			subscribers:         make(map[k8stypes.UID]map[chan struct{}]struct{}),
+			lastSeen:            make(map[k8stypes.UID]podObservation),
 		}
 		_, _ = pods.AddEventHandler(cache.ResourceEventHandlerFuncs{
 			AddFunc: pods.notify,
@@ -42,7 +50,7 @@ func (b *KubernetesBackend) acquirePodObservation(ctx context.Context) (*kuberne
 				pods.notify(old)
 				pods.notify(current)
 			},
-			DeleteFunc: pods.notify,
+			DeleteFunc: pods.recordDeletion,
 		})
 		b.podObservation = pods
 		go func() {
@@ -95,14 +103,39 @@ func (p *kubernetesPodObservation) subscribe(uid k8stypes.UID) (<-chan struct{},
 		delete(p.subscribers[uid], updates)
 		if len(p.subscribers[uid]) == 0 {
 			delete(p.subscribers, uid)
+			delete(p.lastSeen, uid)
 		}
 	}
 }
 
-func (p *kubernetesPodObservation) notify(obj interface{}) {
-	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-		obj = tombstone.Obj
+func (p *kubernetesPodObservation) lastObservedPod(uid k8stypes.UID) podObservation {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastSeen[uid]
+}
+
+func (p *kubernetesPodObservation) seedFromCache(uid k8stypes.UID) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	objects, _ := p.GetIndexer().ByIndex(kubernetesJobUIDIndex, string(uid))
+	for _, obj := range objects {
+		p.rememberPod(uid, obj.(*corev1.Pod), false, true)
 	}
+}
+
+func (p *kubernetesPodObservation) notify(obj interface{}) {
+	p.observe(obj, false)
+}
+
+func (p *kubernetesPodObservation) recordDeletion(obj interface{}) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		p.observe(tombstone.Obj, false)
+		return
+	}
+	p.observe(obj, true)
+}
+
+func (p *kubernetesPodObservation) observe(obj interface{}, watchDeletion bool) {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
 		return
@@ -113,11 +146,26 @@ func (p *kubernetesPodObservation) notify(obj interface{}) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.rememberPod(owner.UID, pod, watchDeletion, false)
 	for updates := range p.subscribers[owner.UID] {
 		select {
 		case updates <- struct{}{}:
 		default:
 		}
+	}
+}
+
+func (p *kubernetesPodObservation) rememberPod(uid k8stypes.UID, pod *corev1.Pod, watchDeletion, seed bool) {
+	if len(p.subscribers[uid]) == 0 || pod.UID == "" {
+		return
+	}
+	previous := p.lastSeen[uid]
+	switch {
+	case previous.pod != nil && previous.pod.UID != pod.UID:
+		previous.multiple = true
+		p.lastSeen[uid] = previous
+	case !seed || previous.pod == nil:
+		p.lastSeen[uid] = podObservation{pod: pod, watchDeletion: watchDeletion, multiple: previous.multiple}
 	}
 }
 
