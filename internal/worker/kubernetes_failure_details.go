@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/warpdotdev/oz-agent-worker/internal/metrics"
 	"github.com/warpdotdev/oz-agent-worker/internal/types"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -103,6 +104,10 @@ func (b *KubernetesBackend) refreshFailureJobDetails(err error, job *batchv1.Job
 		return
 	}
 
+	// Do not replace a verified deadline with a lagging watch snapshot.
+	if failure.metricsReason == metrics.TaskFailureReasonActiveDeadline && failure.exitCode == sigtermExitCode && !jobExceededActiveDeadline(job) {
+		return
+	}
 	jobDetails, truncated := projectKubernetesJob(job)
 	failure.failureDetails.Kubernetes.Job = jobDetails
 	failure.failureDetails.Kubernetes.Truncated = failure.failureDetails.Kubernetes.Truncated || truncated

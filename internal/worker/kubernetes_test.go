@@ -172,7 +172,7 @@ func TestInspectPodFailureRespectsUnschedulableTimeout(t *testing.T) {
 			Status: corev1.PodStatus{
 				Conditions: []corev1.PodCondition{unschedulableCondition},
 			},
-		}, nil, "testing")
+		}, nil, "testing", false)
 		if err == nil || !strings.Contains(err.Error(), "unschedulable") {
 			t.Fatalf("expected unschedulable error, got %v", err)
 		}
@@ -196,7 +196,7 @@ func TestInspectPodFailureRespectsUnschedulableTimeout(t *testing.T) {
 			Status: corev1.PodStatus{
 				Conditions: []corev1.PodCondition{unschedulableCondition},
 			},
-		}, nil, "testing")
+		}, nil, "testing", false)
 		if err != nil {
 			t.Fatalf("expected no error before timeout, got %v", err)
 		}
@@ -220,7 +220,7 @@ func TestInspectPodFailureRespectsUnschedulableTimeout(t *testing.T) {
 			Status: corev1.PodStatus{
 				Conditions: []corev1.PodCondition{unschedulableCondition},
 			},
-		}, nil, "testing")
+		}, nil, "testing", false)
 		if err != nil {
 			t.Fatalf("expected no error when timeout is disabled, got %v", err)
 		}
@@ -256,7 +256,7 @@ func TestInspectPodFailureReportsContainerExitDiagnostics(t *testing.T) {
 				},
 			},
 		},
-	}, nil, "testing")
+	}, nil, "testing", false)
 	if err == nil {
 		t.Fatal("expected container termination error")
 	}
@@ -309,7 +309,7 @@ func TestInspectPodFailureIgnoresRestartableSidecarExitCodes(t *testing.T) {
 					},
 				},
 			},
-		}, nil, "testing")
+		}, nil, "testing", false)
 		if err != nil {
 			t.Fatalf("expected no failure for terminated restartable sidecar, got %v", err)
 		}
@@ -329,7 +329,7 @@ func TestInspectPodFailureIgnoresRestartableSidecarExitCodes(t *testing.T) {
 					},
 				},
 			},
-		}, nil, "testing")
+		}, nil, "testing", false)
 		if err == nil || !strings.Contains(err.Error(), "init container copy-sidecar-0") {
 			t.Fatalf("expected init container failure, got %v", err)
 		}
@@ -358,7 +358,7 @@ func TestInspectPodFailureIgnoresRestartableSidecarExitCodes(t *testing.T) {
 					},
 				},
 			},
-		}, nil, "testing")
+		}, nil, "testing", false)
 		if err == nil || !strings.Contains(err.Error(), "container task") || !strings.Contains(err.Error(), "exited with code 2") {
 			t.Fatalf("expected task container failure attribution, got %v", err)
 		}
@@ -379,7 +379,7 @@ func TestInspectPodFailureIgnoresRestartableSidecarExitCodes(t *testing.T) {
 					},
 				},
 			},
-		}, nil, "testing")
+		}, nil, "testing", false)
 		if err == nil || !strings.Contains(err.Error(), "ImagePullBackOff") {
 			t.Fatalf("expected image pull failure, got %v", err)
 		}

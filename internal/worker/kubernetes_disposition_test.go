@@ -88,7 +88,7 @@ func TestKubernetesFailureDisposition(t *testing.T) {
 				state.Waiting = &corev1.ContainerStateWaiting{Reason: tc.waiting}
 			}
 			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "task", State: state}}
-			err := backend.inspectPodFailureAt(context.Background(), pod, nil, kubernetesFailureSourcePodWatch)
+			err := backend.inspectPodFailureAt(context.Background(), pod, nil, kubernetesFailureSourcePodWatch, false)
 			if err == nil || jobDisposition(err) != tc.want {
 				t.Fatalf("disposition=%v want=%v err=%v", jobDisposition(err), tc.want, err)
 			}

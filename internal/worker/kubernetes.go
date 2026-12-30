@@ -1459,9 +1459,11 @@ func (b *KubernetesBackend) detectPodFailure(ctx context.Context, pods []corev1.
 }
 
 func (b *KubernetesBackend) detectPodFailureAt(ctx context.Context, pods []corev1.Pod, job *batchv1.Job, source kubernetesFailureObservationSource) error {
-	for _, pod := range pods {
-		if failure := b.inspectPodFailureAt(ctx, &pod, job, source); failure != nil {
-			logs := b.collectPodLogs(ctx, []corev1.Pod{pod})
+	exactPod := singleJobPod(pods, job)
+	for i := range pods {
+		pod := &pods[i]
+		if failure := b.inspectPodFailureAt(ctx, pod, job, source, pod == exactPod); failure != nil {
+			logs := b.collectPodLogs(ctx, []corev1.Pod{*pod})
 			if logs != "" {
 				log.Infof(ctx, "Pod %s output:\n%s", pod.Name, logs)
 			}
@@ -1471,7 +1473,7 @@ func (b *KubernetesBackend) detectPodFailureAt(ctx context.Context, pods []corev
 	return nil
 }
 
-func (b *KubernetesBackend) inspectPodFailureAt(ctx context.Context, pod *corev1.Pod, job *batchv1.Job, source kubernetesFailureObservationSource) error {
+func (b *KubernetesBackend) inspectPodFailureAt(ctx context.Context, pod *corev1.Pod, job *batchv1.Job, source kubernetesFailureObservationSource, exactPod bool) error {
 	var events []corev1.Event
 	eventsLoaded := false
 	loadEvents := func() []corev1.Event {
@@ -1489,7 +1491,7 @@ func (b *KubernetesBackend) inspectPodFailureAt(ctx context.Context, pod *corev1
 		err = withJobDisposition(err, disposition)
 		return withFailureDetails(err, buildKubernetesFailureDetails(source, job, pod, container, loadEvents()))
 	}
-	if strings.EqualFold(pod.Status.Reason, "Evicted") || strings.Contains(strings.ToLower(pod.Status.Message), "evict") {
+	if (strings.EqualFold(pod.Status.Reason, "Evicted") || strings.Contains(strings.ToLower(pod.Status.Message), "evict")) && !hasTaskExit143(pod) {
 		return withDetails(newBackendFailure(metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonEvicted, b.podFailureError(pod)), nil)
 	}
 
@@ -1520,8 +1522,19 @@ func (b *KubernetesBackend) inspectPodFailureAt(ctx context.Context, pod *corev1
 
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.State.Terminated != nil && terminatedExitCode(status.State.Terminated) != 0 {
-			err := newBackendFailureWithExitCode(metrics.TaskFailurePhaseBackend, classifyTerminatedReason(status.State.Terminated.Reason), b.containerTerminatedFailureError(pod, "container", status.Name, status.State.Terminated), terminatedExitCode(status.State.Terminated))
-			return withDetails(err, terminatedContainerFailureDetails("regular", status.Name, status.State.Terminated))
+			terminated := status.State.Terminated
+			exitCode := terminatedExitCode(terminated)
+			reason := classifyTerminatedReason(terminated.Reason)
+			details := terminatedContainerFailureDetails("regular", status.Name, terminated)
+			if exactPod && status.Name == kubernetesTaskContainerName && exitCode == sigtermExitCode && reason == metrics.TaskFailureReasonContainerExit {
+				if reason, evidence, cause := b.diagnoseTaskExit143(ctx, pod, job); cause != nil {
+					failure := withDetails(newBackendFailureWithExitCode(metrics.TaskFailurePhaseBackend, reason, cause, exitCode), details)
+					b.refreshFailureJobDetails(failure, evidence, job.UID)
+					return failure
+				}
+			}
+			err := newBackendFailureWithExitCode(metrics.TaskFailurePhaseBackend, reason, b.containerTerminatedFailureError(pod, "container", status.Name, terminated), exitCode)
+			return withDetails(err, details)
 		}
 		if status.State.Waiting != nil && isImmediateContainerFailure(status.State.Waiting.Reason) {
 			err := newBackendFailure(metrics.TaskFailurePhaseBackend, classifyWaitingReason(status.State.Waiting.Reason, false), b.containerWaitingFailureError(pod, "container", status.Name, status.State.Waiting))
