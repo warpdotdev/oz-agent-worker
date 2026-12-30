@@ -1045,6 +1045,16 @@ func TestLoadCapacityLimitsRejectsPartialAndInvalidValues(t *testing.T) {
 		wantErrPart string
 	}{
 		{
+			name:        "null block",
+			yaml:        "worker_id: w\ncapacity_limits: null\n",
+			wantErrPart: "both cpu and memory",
+		},
+		{
+			name:        "merged null block",
+			yaml:        "worker_id: w\n<<: {capacity_limits: null}\n",
+			wantErrPart: "both cpu and memory",
+		},
+		{
 			name:        "empty block",
 			yaml:        "worker_id: w\ncapacity_limits: {}\n",
 			wantErrPart: "both cpu and memory",
