@@ -45,7 +45,15 @@ func jobExceededActiveDeadline(job *batchv1.Job) bool {
 	})
 }
 
-func (b *KubernetesBackend) diagnoseTaskExit143(ctx context.Context, pod *corev1.Pod, job *batchv1.Job) (metrics.TaskFailureReason, *batchv1.Job, error) {
+func taskFinishedBeforeJobDeadline(finishedAt metav1.Time, job *batchv1.Job) bool {
+	if finishedAt.IsZero() || job.Status.StartTime.IsZero() || job.Spec.ActiveDeadlineSeconds == nil || *job.Spec.ActiveDeadlineSeconds <= 0 {
+		return false
+	}
+	// Another container can keep the Job running after the task has already exited.
+	return int64(finishedAt.Sub(job.Status.StartTime.Time)/time.Second) < *job.Spec.ActiveDeadlineSeconds
+}
+
+func (b *KubernetesBackend) diagnoseTaskExit143(ctx context.Context, pod *corev1.Pod, job *batchv1.Job, finishedAt metav1.Time) (metrics.TaskFailureReason, *batchv1.Job, error) {
 	if ctx.Err() != nil {
 		return "", nil, nil
 	}
@@ -79,7 +87,7 @@ func (b *KubernetesBackend) diagnoseTaskExit143(ctx context.Context, pod *corev1
 	switch {
 	case evicted && !deadline:
 		return metrics.TaskFailureReasonEvicted, job, errors.New("the task pod was evicted by Kubernetes")
-	case deadline && !evicted:
+	case deadline && !evicted && !taskFinishedBeforeJobDeadline(finishedAt, job):
 		return metrics.TaskFailureReasonActiveDeadline, job, errors.New("the Kubernetes Job exceeded its active deadline")
 	default:
 		return "", nil, nil

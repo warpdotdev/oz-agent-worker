@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/warpdotdev/oz-agent-worker/internal/metrics"
 	batchv1 "k8s.io/api/batch/v1"
@@ -49,13 +50,14 @@ func TestKubernetesExit143Diagnosis(t *testing.T) {
 		assertFailure(t, result.err, metrics.TaskFailureReasonActiveDeadline)
 	})
 	for _, tc := range []struct {
-		name, podReason, jobReason, containerReason string
-		ownerMismatch, multiple                     bool
-		want                                        metrics.TaskFailureReason
+		name, podReason, jobReason, containerReason     string
+		ownerMismatch, multiple, finishedBeforeDeadline bool
+		want                                            metrics.TaskFailureReason
 	}{
 		{name: "eviction", podReason: "Evicted", want: metrics.TaskFailureReasonEvicted},
 		{name: "eviction text and BackoffLimitExceeded are not evidence", jobReason: "BackoffLimitExceeded", want: metrics.TaskFailureReasonContainerExit},
-		{name: "conflicting evidence", podReason: "Evicted", jobReason: "DeadlineExceeded", want: metrics.TaskFailureReasonContainerExit},
+		{name: "task finished before the Job deadline", jobReason: "DeadlineExceeded", finishedBeforeDeadline: true, want: metrics.TaskFailureReasonContainerExit},
+		{name: "conflicting evidence", podReason: "Evicted", jobReason: "DeadlineExceeded", finishedBeforeDeadline: true, want: metrics.TaskFailureReasonContainerExit},
 		{name: "another Job owns the Pod", ownerMismatch: true, jobReason: "DeadlineExceeded", want: metrics.TaskFailureReasonContainerExit},
 		{name: "multiple matching Pods", multiple: true, jobReason: "DeadlineExceeded", want: metrics.TaskFailureReasonContainerExit},
 		{name: "OOM takes precedence over eviction", containerReason: "OOMKilled", podReason: "Evicted", want: metrics.TaskFailureReasonContainerOOM},
@@ -67,6 +69,12 @@ func TestKubernetesExit143Diagnosis(t *testing.T) {
 				observed.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: tc.jobReason}}
 			}
 			observedPod := pod.DeepCopy()
+			if tc.finishedBeforeDeadline {
+				start := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+				observed.Status.StartTime = new(metav1.NewTime(start))
+				observed.Spec.ActiveDeadlineSeconds = new(int64(600))
+				observedPod.Status.ContainerStatuses[0].State.Terminated.FinishedAt = metav1.NewTime(start.Add(time.Minute))
+			}
 			observedPod.Status.Reason, observedPod.Status.Message = tc.podReason, "raw eviction-looking diagnostics"
 			if tc.containerReason != "" {
 				observedPod.Status.ContainerStatuses[0].State.Terminated.Reason = tc.containerReason

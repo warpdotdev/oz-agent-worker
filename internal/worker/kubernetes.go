@@ -1527,7 +1527,7 @@ func (b *KubernetesBackend) inspectPodFailureAt(ctx context.Context, pod *corev1
 			reason := classifyTerminatedReason(terminated.Reason)
 			details := terminatedContainerFailureDetails("regular", status.Name, terminated)
 			if exactPod && status.Name == kubernetesTaskContainerName && exitCode == sigtermExitCode && reason == metrics.TaskFailureReasonContainerExit {
-				if reason, evidence, cause := b.diagnoseTaskExit143(ctx, pod, job); cause != nil {
+				if reason, evidence, cause := b.diagnoseTaskExit143(ctx, pod, job, terminated.FinishedAt); cause != nil {
 					failure := withDetails(newBackendFailureWithExitCode(metrics.TaskFailurePhaseBackend, reason, cause, exitCode), details)
 					b.refreshFailureJobDetails(failure, evidence, job.UID)
 					return failure
