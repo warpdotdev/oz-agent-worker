@@ -265,6 +265,19 @@ func Load(path string) (*FileConfig, error) {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
 	}
 
+	if cfg.CapacityLimits == nil {
+		// Pointer decoding collapses an explicit YAML null into an omitted value.
+		var presence struct {
+			CapacityLimits yaml.Node `yaml:"capacity_limits"`
+		}
+		if err := yaml.Unmarshal(data, &presence); err != nil {
+			return nil, fmt.Errorf("failed to parse config file: %w", err)
+		}
+		if presence.CapacityLimits.Kind != 0 {
+			return nil, errors.New("invalid config: capacity_limits requires both cpu and memory to be set")
+		}
+	}
+
 	if err := configValidator.Struct(cfg); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", formatValidationErrors(err))
 	}

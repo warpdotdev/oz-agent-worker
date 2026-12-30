@@ -31,6 +31,7 @@ override does not translate another backend's YAML into the chosen backend.
 | `collect_task_logs` | `true` | Collect task logs when requested by the server; [limitations and redaction](monitoring.md#per-task-logs). |
 | `idle_on_complete` | Unset (CLI default `45m`) | Legacy agent follow-up idle duration, e.g. `10m` or `0s`; task-level idle configuration may supersede it. |
 | `credential_proxy_url` | Unset | Base URL of a self-hosted `warp-credential-proxy` (e.g. `http://proxy.internal:3128`). Supported on all backends; loopback hosts are rejected on Docker and Kubernetes. |
+| `capacity_limits` | Unset | File-only advertised capacity, e.g. `{cpu: "8", memory: "24Gi"}`; both positive whole vCPU and whole GiB values are required when present. Omit the key to disable advertising; null and empty blocks are rejected. |
 | `backend` | Docker | One backend configuration object; follow the [backend guides](README.md#choose-a-backend). |
 
 For example, add these shared keys above any single backend block:
