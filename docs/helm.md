@@ -50,6 +50,7 @@ See [values.yaml](../charts/oz-agent-worker/values.yaml) for all default values.
 | `warp.apiKeySecret.create`, `warp.apiKeySecret.name`, `warp.apiKeySecret.key`, `warp.apiKeySecret.value` | Existing Secret by default (`oz-agent-worker`, key `WARP_API_KEY`). `create: true` renders the supplied `value` into a Secret; avoid committing credentials or putting them in Helm history. |
 | `warp.webSocketURL`, `warp.serverRootURL` | Worker connection endpoints; defaults are in `values.yaml`. |
 | `worker.workerId`, `worker.logLevel`, `worker.cleanup`, `worker.maxConcurrentTasks`, `worker.collectTaskLogs`, `worker.idleOnComplete` | Worker identity (required), logging and shared [service settings](configuration.md). |
+| `worker.capacityLimits.cpu`, `worker.capacityLimits.memory` | Optional advertised worker capacity (`capacity_limits`); when set, both positive whole vCPUs (e.g. `"8"`) and positive whole GiB (e.g. `"24Gi"`) are required. |
 | `worker.extraArgs`, `worker.extraEnv` | Additional CLI arguments / Kubernetes EnvVar list for the worker process, not the task. Example: `extraArgs: ["--max-prewarmed-sandboxes", "2"]`. |
 | `worker.deploymentAnnotations`, `worker.podAnnotations`, `worker.podLabels` | Metadata maps for the long-lived Deployment / worker Pod. |
 | `worker.terminationGracePeriodSeconds`, `worker.livenessProbe` | Shutdown grace (default `30`) and worker liveness; `livenessProbe: null` disables the probe. |

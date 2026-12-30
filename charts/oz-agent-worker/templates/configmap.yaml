@@ -14,6 +14,13 @@ data:
     {{- if .Values.worker.idleOnComplete }}
     idle_on_complete: {{ .Values.worker.idleOnComplete | quote }}
     {{- end }}
+    {{- with .Values.worker.capacityLimits }}
+    {{- if or .cpu .memory }}
+    capacity_limits:
+      cpu: {{ required "worker.capacityLimits.cpu is required when worker.capacityLimits is set" .cpu | quote }}
+      memory: {{ required "worker.capacityLimits.memory is required when worker.capacityLimits is set" .memory | quote }}
+    {{- end }}
+    {{- end }}
     backend:
       kubernetes:
         namespace: {{ default .Release.Namespace .Values.kubernetesBackend.namespace | quote }}
