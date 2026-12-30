@@ -38,6 +38,12 @@ worker:
   maxConcurrentTasks: 0
   collectTaskLogs: true
   idleOnComplete: ""
+  # Optional aggregate compute capacity advertised to the Warp server in the
+  # worker handshake. When set, both cpu (positive whole vCPUs, e.g. "8") and
+  # memory (positive whole GiB, e.g. "24Gi") are required.
+  capacityLimits:
+    cpu: ""
+    memory: ""
   extraArgs: []
   extraEnv: []
   deploymentAnnotations: {}
