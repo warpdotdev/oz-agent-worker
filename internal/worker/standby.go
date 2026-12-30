@@ -309,6 +309,9 @@ func (w *Worker) sendStandbyMessage(messageType types.MessageType, payload any) 
 
 func (w *Worker) prepareStandbyTaskParams(create *types.PrewarmCreateMessage) *TaskParams {
 	envVars := w.commonEnvVars()
+	if w.credentialProxyURL != nil {
+		envVars = append(envVars, fmt.Sprintf("WARP_CREDENTIAL_PROXY_URL=%s", w.credentialProxyURL.String()))
+	}
 	for key, value := range create.EnvVars {
 		envVars = append(envVars, fmt.Sprintf("%s=%s", key, value))
 	}
