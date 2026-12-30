@@ -69,11 +69,32 @@ func AugmentArgsForTask(task *types.Task, args []string, opts TaskAugmentOptions
 		// Forward the AWS Bedrock OIDC role ARN, if any. When a region is also
 		// configured, pair it with --bedrock-role-region so the Warp client's
 		// STS AssumeRoleWithWebIdentity call targets the right regional endpoint.
-		if aws := task.AgentConfigSnapshot.InferenceProviders; aws != nil && aws.Aws != nil && !aws.Aws.Disabled {
-			if role := strings.TrimSpace(aws.Aws.RoleARN); role != "" {
-				args = append(args, "--bedrock-inference-role", role)
-				if region := strings.TrimSpace(aws.Aws.Region); region != "" {
-					args = append(args, "--bedrock-role-region", region)
+		if ip := task.AgentConfigSnapshot.InferenceProviders; ip != nil {
+			if ip.Aws != nil && !ip.Aws.Disabled {
+				if role := strings.TrimSpace(ip.Aws.RoleARN); role != "" {
+					args = append(args, "--bedrock-inference-role", role)
+					if region := strings.TrimSpace(ip.Aws.Region); region != "" {
+						args = append(args, "--bedrock-role-region", region)
+					}
+				}
+			}
+			if v := ip.Vertex; v != nil {
+				projectID := strings.TrimSpace(v.ProjectID)
+				location := strings.TrimSpace(v.Location)
+				projectNumber := strings.TrimSpace(v.ProjectNumber)
+				poolID := strings.TrimSpace(v.PoolID)
+				providerID := strings.TrimSpace(v.ProviderID)
+				if projectID != "" && location != "" && projectNumber != "" && poolID != "" && providerID != "" {
+					args = append(args,
+						"--vertex-inference-project", projectID,
+						"--vertex-inference-location", location,
+						"--vertex-inference-project-number", projectNumber,
+						"--vertex-inference-pool-id", poolID,
+						"--vertex-inference-provider-id", providerID,
+					)
+					if sa := strings.TrimSpace(v.ServiceAccountEmail); sa != "" {
+						args = append(args, "--vertex-inference-service-account", sa)
+					}
 				}
 			}
 		}

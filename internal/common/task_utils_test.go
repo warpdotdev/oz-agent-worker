@@ -199,6 +199,51 @@ func TestAugmentArgsForTask_IdleOnCompletePrecedence(t *testing.T) {
 			expected: []string{"agent", "run", "--computer-use", "--idle-on-complete"},
 		},
 		{
+			name: "forwards --vertex-inference-* flags when vertex inference provider is configured",
+			task: &types.Task{
+				AgentConfigSnapshot: &types.AmbientAgentConfig{
+					InferenceProviders: &types.InferenceProviders{
+						Vertex: &types.VertexInferenceProvider{
+							ProjectID:           "demo-project",
+							Location:            "us-east5",
+							ProjectNumber:       "123456789",
+							PoolID:              "warp-pool",
+							ProviderID:          "warp-oidc",
+							ServiceAccountEmail: "vertex@demo-project.iam.gserviceaccount.com",
+						},
+					},
+				},
+			},
+			opts: TaskAugmentOptions{},
+			expected: []string{
+				"agent",
+				"run",
+				"--computer-use",
+				"--vertex-inference-project", "demo-project",
+				"--vertex-inference-location", "us-east5",
+				"--vertex-inference-project-number", "123456789",
+				"--vertex-inference-pool-id", "warp-pool",
+				"--vertex-inference-provider-id", "warp-oidc",
+				"--vertex-inference-service-account", "vertex@demo-project.iam.gserviceaccount.com",
+				"--idle-on-complete",
+			},
+		},
+		{
+			name: "omits --vertex-inference-* flags when vertex config is incomplete",
+			task: &types.Task{
+				AgentConfigSnapshot: &types.AmbientAgentConfig{
+					InferenceProviders: &types.InferenceProviders{
+						Vertex: &types.VertexInferenceProvider{
+							ProjectID: "demo-project",
+							Location:  "global",
+						},
+					},
+				},
+			},
+			opts:     TaskAugmentOptions{},
+			expected: []string{"agent", "run", "--computer-use", "--idle-on-complete"},
+		},
+		{
 			name: "adds --share public:view when session_sharing.public_access is VIEWER",
 			task: &types.Task{
 				AgentConfigSnapshot: &types.AmbientAgentConfig{
