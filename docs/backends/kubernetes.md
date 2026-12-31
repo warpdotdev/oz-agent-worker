@@ -28,7 +28,7 @@ All keys below are under `backend.kubernetes`:
 | `setup_command` | Unset | `/opt/oz/setup.sh`; runs in a setup init container via `/bin/sh -c`, in `/workspace`. Write agent variables to `$OZ_ENVIRONMENT_FILE`. |
 | `teardown_command` | Unset | `/opt/oz/teardown.sh`; task container `preStop` hook via `/bin/sh -c`, not a guaranteed post-success hook. |
 | `extra_labels` | `{}` | `{team: platform}`; task Job and Pod labels, with worker identity labels applied last. |
-| `extra_annotations` | `{}` | `{owner: platform}`; task Job and Pod annotations. |
+| `extra_annotations` | `{}` | `{owner: platform}`; task Job and Pod annotations. Overrides the [scale-down protection](#protecting-tasks-from-node-scale-down) default. |
 | `active_deadline_seconds` | No cap in worker YAML; Helm `28800` | `28800`; Job wall-clock deadline in seconds. Omit in worker YAML, or set Helm value to `null`, for no cap. |
 | `ttl_seconds_after_finished` | `86400` | `3600`; retained finished Job lifetime in seconds when cleanup is enabled. Ignored when `cleanup: false`. |
 | `workspace_size_limit` | Unset | `10Gi`; caps the workspace `emptyDir`. Not with `task_volume` or its alias. |
@@ -169,6 +169,40 @@ pod_template:
               name: my-k8s-secret
               key: secret-key
 ```
+
+## Protecting tasks from node scale-down
+
+A cluster autoscaler can remove an underused node while a task is still running on
+it. Task Jobs are not retried, so the run fails. To prevent this, the worker sets
+`cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` on task and standby Pods.
+
+Nodes then stay up until their tasks and standbys finish, which can slow scale-down
+and increase cost. Set `active_deadline_seconds` to bound this. To allow eviction,
+override the default:
+
+```yaml
+worker_id: my-worker
+backend:
+  kubernetes:
+    extra_annotations:
+      cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
+```
+
+The worker does not add the default when `pod_template` selects or tolerates GKE
+Spot capacity, selects a GKE compute class, or uses inter-Pod affinity. GKE
+Autopilot rejects Spot Pods with this annotation and does not support it with the
+others. On GKE Standard, you can opt in through `extra_annotations`.
+
+On GKE Autopilot, these are
+[extended duration Pods](https://cloud.google.com/kubernetes-engine/docs/how-to/extended-duration-pods):
+they run on their own nodes where possible, can have higher minimum resource
+requests, and are limited to 50 distinct CPU request values per cluster.
+
+The annotation does not prevent priority preemption, manual drains, node repairs,
+or VM maintenance. Karpenter does not use it; set `karpenter.sh/do-not-disrupt: "true"`
+in `extra_annotations` instead. When a disruption does end a task, the worker
+reports `node_scale_down`, `pod_preempted`, or `pod_disrupted` where Kubernetes
+provides enough evidence.
 
 ## Kubernetes client rate limits
 

@@ -9,7 +9,10 @@ import (
 	"github.com/warpdotdev/oz-agent-worker/internal/metrics"
 )
 
-const sigtermExitCode = 128 + int(syscall.SIGTERM)
+const (
+	sigkillExitCode = 128 + int(syscall.SIGKILL)
+	sigtermExitCode = 128 + int(syscall.SIGTERM)
+)
 
 func taskFailureLabels(err error) (metrics.TaskFailurePhase, metrics.TaskFailureReason) {
 	if errors.Is(err, context.DeadlineExceeded) {

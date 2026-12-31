@@ -41,6 +41,16 @@ Until the server uses `execution_id`, persist against the same active execution 
 
 This work does not change failure classification, user-facing formatting, WebSocket acknowledgement/retry behavior, or worker reattachment.
 
+### Disruption classification
+The worker classifies externally initiated Pod terminations from structured evidence:
+- `pod_preempted` / `pod_preempted_before_start`: a `PreemptionByScheduler` condition or a matching scheduler `Preempted` Event.
+- `node_scale_down`: a `ScaleDown` Event from `cluster-autoscaler` whose Pod name, namespace, and UID match.
+- `pod_disrupted`: a `DisruptionTarget` condition with reason `EvictionByEvictionAPI`, `DeletionByTaintManager`, or `DeletionByPodGC`, without a matching `ScaleDown` Event.
+
+A Pod that is still running is never classified from an Event alone, because Events can be recorded for a Pod that is not removed. OOM kills, kubelet evictions, and exit codes other than 0, 137, and 143 keep their own classification. Event reporters are used only inside the worker. The one use of Event messages is excluding the scheduler's in-memory preemption notice. Neither is logged or sent.
+
+Events are limited to warnings, `Killing`, and the disruption reasons `Preempted`, `ScaleDown`, `TaintManagerEviction`, and `Evicted`. Disruption Events are kept first when the limit applies. If the Pod is already gone when its Job fails, the last observed Pod state is reported.
+
 ## Kubernetes field decisions
 The following list records every Kubernetes field considered during design and the decision to include or omit it based on diagnostic value and customer-data risk.
 

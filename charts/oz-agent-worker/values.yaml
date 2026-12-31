@@ -105,6 +105,8 @@ kubernetesBackend:
   setupCommand: ""
   teardownCommand: ""
   extraLabels: {}
+  # Task and standby pods default to cluster-autoscaler.kubernetes.io/safe-to-evict:
+  # "false" where supported. Set that key to "true" here to allow eviction.
   extraAnnotations: {}
   # Hard wall-clock cap on how long a single task Job (and its pod) may run
   # before Kubernetes terminates it and marks the Job failed with a

@@ -133,6 +133,8 @@ const (
 	TaskFailureReasonJobFailed         TaskFailureReason = "job_failed"
 	TaskFailureReasonPodPreempted      TaskFailureReason = "pod_preempted"
 	TaskFailureReasonPreStartPreempted TaskFailureReason = "pod_preempted_before_start"
+	TaskFailureReasonNodeScaleDown     TaskFailureReason = "node_scale_down"
+	TaskFailureReasonPodDisrupted      TaskFailureReason = "pod_disrupted"
 	TaskFailureReasonEvicted           TaskFailureReason = "evicted"
 	TaskFailureReasonPodWatch          TaskFailureReason = "pod_watch"
 	TaskFailureReasonUnschedulable     TaskFailureReason = "unschedulable"
@@ -179,6 +181,8 @@ var (
 		TaskFailureReasonJobFailed,
 		TaskFailureReasonPodPreempted,
 		TaskFailureReasonPreStartPreempted,
+		TaskFailureReasonNodeScaleDown,
+		TaskFailureReasonPodDisrupted,
 		TaskFailureReasonEvicted,
 		TaskFailureReasonPodWatch,
 		TaskFailureReasonUnschedulable,

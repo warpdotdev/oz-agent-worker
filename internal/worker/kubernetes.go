@@ -486,7 +486,7 @@ func (b *KubernetesBackend) ExecuteTask(ctx context.Context, params *TaskParams)
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels:      jobLabels,
-					Annotations: jobAnnotations,
+					Annotations: taskPodAnnotations(&podSpec, b.config.ExtraAnnotations),
 				},
 				Spec: podSpec,
 			},
@@ -771,7 +771,7 @@ func (b *KubernetesBackend) handleJobStateAt(ctx context.Context, jobState *batc
 		return &jobResult{err: nil}
 	}
 	if jobFailed(jobState) {
-		if failure := b.jobPreemptionFailure(ctx, jobState, source, observation); failure != nil {
+		if failure := b.jobDisruptionFailure(ctx, jobState, source, observation); failure != nil {
 			return &jobResult{err: failure}
 		}
 		pods, _ := b.listPods(ctx, podSelector)
@@ -784,7 +784,15 @@ func (b *KubernetesBackend) handleJobStateAt(ctx context.Context, jobState *batc
 		}
 		metricsReason := classifyJobFailure(jobState)
 		failure := newBackendFailure(metrics.TaskFailurePhaseBackend, metricsReason, b.jobFailureError(jobState))
-		return &jobResult{err: withJobDisposition(withFailureDetails(failure, b.kubernetesFailureDetails(ctx, source, jobState, nil, nil)), jobExecutionStopped)}
+		var lastPod *corev1.Pod
+		var container *types.KubernetesContainerFailureDetails
+		if observation != nil {
+			if lastSeen := observation.lastObservedPod(jobState.UID); lastSeen.pod != nil && !lastSeen.multiple {
+				lastPod = lastSeen.pod
+				container, _ = failedPodContainer(lastPod)
+			}
+		}
+		return &jobResult{err: withJobDisposition(withFailureDetails(failure, b.kubernetesFailureDetails(ctx, source, jobState, lastPod, container)), jobExecutionStopped)}
 	}
 	return nil
 }
