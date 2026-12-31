@@ -62,7 +62,7 @@ See [values.yaml](../charts/oz-agent-worker/values.yaml) for all default values.
 | `kubernetesBackend.useImageVolumes`, `kubernetesBackend.preflightImage`, `kubernetesBackend.preflightTimeout`, `kubernetesBackend.preflightResources` | Startup probing / sidecar mounting; examples below and [backend details](backends/kubernetes.md). |
 | `kubernetesBackend.sidecarImageMappings`, `kubernetesBackend.sidecarImage` | Sidecar remapping or legacy warp-agent mapping; do not combine non-empty values. `coding_cli_sidecars` is only a worker YAML option, not a chart value. |
 | `kubernetesBackend.setupCommand`, `kubernetesBackend.teardownCommand` | Task setup init container and task `preStop` hook. |
-| `kubernetesBackend.extraLabels`, `kubernetesBackend.extraAnnotations` | Task Job and Pod metadata, not worker metadata. |
+| `kubernetesBackend.extraLabels`, `kubernetesBackend.extraAnnotations` | Task Job and Pod metadata, not worker metadata. Annotations override the default [scale-down protection](backends/kubernetes.md#protecting-tasks-from-node-scale-down). |
 | `kubernetesBackend.activeDeadlineSeconds` | Task wall-clock cap, default `28800` (8h); `null` disables. |
 | `kubernetesBackend.ttlSecondsAfterFinished` | Retained finished Job TTL, default `86400` (24h); no TTL when `worker.cleanup: false`. |
 | `kubernetesBackend.workspaceSizeLimit` | Workspace `emptyDir` cap, e.g. `10Gi`; cannot be combined with a task volume. |
@@ -182,7 +182,9 @@ running Warp sessions from worker pod rotation as long as the task Job and task 
 remain healthy. The default `worker.terminationGracePeriodSeconds` only needs to
 cover WebSocket close and metrics flush.
 
-This does not make task Pods disruption-proof. If Karpenter or another cluster
+Task Pods are protected from cluster autoscaler scale-down
+[by default](backends/kubernetes.md#protecting-tasks-from-node-scale-down), but
+this does not make them disruption-proof. If Karpenter or another cluster
 operation evicts the node that is actually running the task Pod, the live Warp
 session can still be interrupted because the process and any pod-local workspace
 state are on that task Pod. For stronger protection, schedule worker pods and

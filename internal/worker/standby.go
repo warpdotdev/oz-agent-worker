@@ -181,7 +181,7 @@ func standbyExitStatus(err error, source taskCancellationSource) (int, string) {
 		return exitCode, string(metrics.TaskFailureReasonTaskCancelled)
 	}
 	_, reason := taskFailureLabels(err)
-	if source == taskCancellationSourceShutdown && (reason == metrics.TaskFailureReasonTaskCancelled || exitCode == sigtermExitCode) {
+	if source == taskCancellationSourceShutdown && causedByWorkerShutdown(reason, exitCode) {
 		reason = metrics.TaskFailureReasonGracefulShutdown
 	}
 	return exitCode, string(reason)

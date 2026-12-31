@@ -225,12 +225,16 @@ func projectKubernetesContainer(container *types.KubernetesContainerFailureDetai
 func projectKubernetesEvents(events []corev1.Event) ([]types.KubernetesEventDetails, bool) {
 	filtered := make([]corev1.Event, 0, len(events))
 	for _, event := range events {
-		if event.Type == corev1.EventTypeWarning || event.Reason == "Killing" ||
-			(event.Type == corev1.EventTypeNormal && event.Reason == kubernetesPreemptedReason) {
+		if event.Type == corev1.EventTypeWarning || event.Reason == "Killing" || isDisruptionEvent(event) {
 			filtered = append(filtered, event)
 		}
 	}
+	// Disruption events sort first so that repeated warnings, such as probe
+	// failures on a terminating Pod, cannot push the cause past the limit.
 	sort.SliceStable(filtered, func(i, j int) bool {
+		if first, second := isDisruptionEvent(filtered[i]), isDisruptionEvent(filtered[j]); first != second {
+			return first
+		}
 		return kubernetesEventLastObserved(filtered[i]).After(kubernetesEventLastObserved(filtered[j]))
 	})
 
@@ -262,6 +266,15 @@ func projectKubernetesEvents(events []corev1.Event) ([]types.KubernetesEventDeta
 		truncated = truncated || typeTruncated || reasonTruncated
 	}
 	return result, truncated
+}
+
+func isDisruptionEvent(event corev1.Event) bool {
+	switch event.Reason {
+	case kubernetesPreemptedReason, kubernetesScaleDownReason, kubernetesTaintManagerEvictionReason, kubernetesEvictedReason:
+		return true
+	default:
+		return false
+	}
 }
 
 func kubernetesEventFirstObserved(event corev1.Event) time.Time {
