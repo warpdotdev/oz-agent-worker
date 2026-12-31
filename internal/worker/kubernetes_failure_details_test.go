@@ -62,7 +62,7 @@ func TestKubernetesFailureDetailsUseCurrentTerminationState(t *testing.T) {
 						},
 					}},
 				},
-			}, nil, kubernetesFailureSourcePodWatch)
+			}, nil, kubernetesFailureSourcePodWatch, false)
 			if err == nil {
 				t.Fatal("expected container failure")
 			}
@@ -265,7 +265,7 @@ func TestKubernetesFailureDetailsCaptureJobAndPodFailureStates(t *testing.T) {
 				Name:  "setup",
 				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}},
 			}}},
-		}, nil, kubernetesFailureSourceSafetyPoll)
+		}, nil, kubernetesFailureSourceSafetyPoll, false)
 		details := taskFailureDetails(err)
 		if details == nil || details.Kubernetes.Container == nil {
 			t.Fatal("expected init-container failure details")
@@ -317,7 +317,7 @@ func TestKubernetesFailureDetailsCaptureJobAndPodFailureStates(t *testing.T) {
 					Reason: "TerminationByKubelet",
 				}},
 			},
-		}, nil, kubernetesFailureSourcePodWatch)
+		}, nil, kubernetesFailureSourcePodWatch, false)
 		details := taskFailureDetails(err)
 		if details == nil || details.Kubernetes.Pod == nil || len(details.Kubernetes.Pod.Conditions) != 1 {
 			t.Fatalf("expected Pod condition details, got %+v", details)
@@ -341,7 +341,7 @@ func TestKubernetesEventCollectionFailureDoesNotHidePodFailure(t *testing.T) {
 	err := backend.inspectPodFailureAt(context.Background(), &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "task-pod", UID: "pod-uid"},
 		Status:     corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Error"},
-	}, nil, kubernetesFailureSourceSafetyPoll)
+	}, nil, kubernetesFailureSourceSafetyPoll, false)
 	if err == nil {
 		t.Fatal("expected Pod failure despite Event-list error")
 	}
