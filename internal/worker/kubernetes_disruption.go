@@ -39,12 +39,22 @@ type podDisruption struct {
 }
 
 func (b *KubernetesBackend) detectObservedPodFailure(ctx context.Context, pods []corev1.Pod, job *batchv1.Job, source kubernetesFailureObservationSource, observation *kubernetesPodObservation) error {
-	if len(pods) == 1 && pods[0].Status.Phase == corev1.PodFailed && !observation.lastObservedPod(job.UID).multiple {
+	if len(pods) == 1 && podExecutionFailed(&pods[0]) && !observation.lastObservedPod(job.UID).multiple {
 		if failure := b.podDisruptionFailure(ctx, job, &pods[0], source, true, false, false); failure != nil {
 			return failure
 		}
 	}
 	return b.detectPodFailureAt(ctx, pods, job, source)
+}
+
+// podExecutionFailed reports whether the Pod can no longer succeed. A terminating
+// Pod stays in the Running phase after its task exits until every sidecar stops.
+func podExecutionFailed(pod *corev1.Pod) bool {
+	if pod.Status.Phase == corev1.PodFailed {
+		return true
+	}
+	container, _ := failedPodContainer(pod)
+	return pod.DeletionTimestamp != nil && container != nil
 }
 
 func (b *KubernetesBackend) jobDisruptionFailure(ctx context.Context, job *batchv1.Job, source kubernetesFailureObservationSource, observation *kubernetesPodObservation) error {
@@ -99,8 +109,8 @@ func (b *KubernetesBackend) podDisruptionFailure(ctx context.Context, job *batch
 		return nil
 	}
 
-	// Events can be recorded for a Pod that is never actually removed, so they
-	// cannot explain a failure while the Pod still exists.
+	// Events can be recorded for a Pod that is never actually removed. Unless the
+	// Pod is terminating or its failure is explained, require that it is gone.
 	deleting := pod.DeletionTimestamp != nil
 	failedByDisruption := disruption.explainsFailedPod && pod.Status.Phase == corev1.PodFailed
 	if !deleting && !failedByDisruption {

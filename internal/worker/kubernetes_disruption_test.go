@@ -129,6 +129,18 @@ func TestObservedPodDisruption(t *testing.T) {
 				Name: "db", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
 			}}
 		}, want: metrics.TaskFailureReasonNodeScaleDown},
+		{name: "task exits before sidecar stops", change: func(pod *corev1.Pod, _ *corev1.Event) {
+			pod.DeletionTimestamp = new(metav1.Now())
+			pod.Status.Phase = corev1.PodRunning
+		}, want: metrics.TaskFailureReasonNodeScaleDown},
+		{name: "terminating without disruption evidence", change: func(pod *corev1.Pod, event *corev1.Event) {
+			event.Reason = "Unrelated"
+			pod.DeletionTimestamp = new(metav1.Now())
+			pod.Status.Phase = corev1.PodRunning
+		}, want: metrics.TaskFailureReasonContainerExit},
+		{name: "scale down event on a pod that is not terminating", change: func(pod *corev1.Pod, _ *corev1.Event) {
+			pod.Status.Phase = corev1.PodRunning
+		}, want: metrics.TaskFailureReasonContainerExit},
 		{name: "API eviction", change: func(pod *corev1.Pod, event *corev1.Event) {
 			event.Reason = "Unrelated"
 			pod.Status.Conditions = []corev1.PodCondition{disruptionTarget("EvictionByEvictionAPI")}
@@ -189,6 +201,22 @@ func TestObservedPodDisruption(t *testing.T) {
 				t.Fatalf("exit code = %d, want the task container's", failure.exitCode)
 			}
 		})
+	}
+}
+
+func TestTerminatingPodIsNotFailedBeforeItsTaskExits(t *testing.T) {
+	job, pod := disruptionTestJobAndPod()
+	job.Status = batchv1.JobStatus{Active: 1}
+	pod.DeletionTimestamp = new(metav1.Now())
+	pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+		Name: kubernetesTaskContainerName, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	}}}
+	backend := &KubernetesBackend{
+		config:    KubernetesBackendConfig{Namespace: job.Namespace},
+		clientset: fake.NewSimpleClientset(pod, scaleDownEvent(pod)),
+	}
+	if err := backend.detectObservedPodFailure(context.Background(), []corev1.Pod{*pod}, job, kubernetesFailureSourcePodWatch, newDisruptionTestObservation(t, job.UID)); err != nil {
+		t.Fatalf("got failure %v while the task can still finish", err)
 	}
 }
 
