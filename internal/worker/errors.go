@@ -14,20 +14,6 @@ const (
 	sigtermExitCode = 128 + int(syscall.SIGTERM)
 )
 
-// causedByWorkerShutdown reports whether a failure observed while the worker is
-// shutting down should be attributed to that shutdown.
-func causedByWorkerShutdown(reason metrics.TaskFailureReason, exitCode int) bool {
-	switch reason {
-	case metrics.TaskFailureReasonTaskCancelled:
-		return true
-	case metrics.TaskFailureReasonPodPreempted, metrics.TaskFailureReasonPreStartPreempted,
-		metrics.TaskFailureReasonNodeScaleDown, metrics.TaskFailureReasonPodDisrupted:
-		return false
-	default:
-		return exitCode == sigtermExitCode
-	}
-}
-
 func taskFailureLabels(err error) (metrics.TaskFailurePhase, metrics.TaskFailureReason) {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return metrics.TaskFailurePhaseBackend, metrics.TaskFailureReasonTaskTimeout

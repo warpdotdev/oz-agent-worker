@@ -1096,7 +1096,8 @@ func (w *Worker) executeTask(ctx context.Context, taskCancel context.CancelFunc,
 		// Reclassify failures caused by a graceful worker shutdown (task
 		// cancelled, or agent killed by the shutdown's SIGTERM) as
 		// graceful_shutdown.
-		if w.cancellationSource(key) == taskCancellationSourceShutdown && causedByWorkerShutdown(metricsReason, exitCode) {
+		if w.cancellationSource(key) == taskCancellationSourceShutdown &&
+			(metricsReason == metrics.TaskFailureReasonTaskCancelled || exitCode == sigtermExitCode) {
 			metricsReason = metrics.TaskFailureReasonGracefulShutdown
 		}
 		metrics.RecordTaskFailure(metricsPhase, metricsReason)

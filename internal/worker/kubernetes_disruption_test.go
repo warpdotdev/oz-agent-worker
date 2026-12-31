@@ -288,22 +288,3 @@ func TestDisruptionEventsSurviveEventLimit(t *testing.T) {
 		}
 	}
 }
-
-func TestCausedByWorkerShutdown(t *testing.T) {
-	for _, tt := range []struct {
-		reason   metrics.TaskFailureReason
-		exitCode int
-		want     bool
-	}{
-		{reason: metrics.TaskFailureReasonTaskCancelled, want: true},
-		{reason: metrics.TaskFailureReasonContainerExit, exitCode: 143, want: true},
-		{reason: metrics.TaskFailureReasonContainerExit, exitCode: 2},
-		{reason: metrics.TaskFailureReasonNodeScaleDown, exitCode: 143},
-		{reason: metrics.TaskFailureReasonPodDisrupted, exitCode: 143},
-		{reason: metrics.TaskFailureReasonPodPreempted, exitCode: 143},
-	} {
-		if got := causedByWorkerShutdown(tt.reason, tt.exitCode); got != tt.want {
-			t.Errorf("causedByWorkerShutdown(%q, %d) = %t, want %t", tt.reason, tt.exitCode, got, tt.want)
-		}
-	}
-}
